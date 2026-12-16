@@ -1,3 +1,2 @@
-* text=auto eol=lf
 *.sh text eol=lf
-buds text eol=lf
+*.md text eol=lf
