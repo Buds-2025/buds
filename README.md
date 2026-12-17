@@ -8,7 +8,7 @@
 curl -fsSL https://raw.githubusercontent.com/Buds-2025/buds/main/buds.sh -o /usr/local/bin/buds && chmod +x /usr/local/bin/buds && buds
 ```
 
-安装完成后，随时在服务器输入 `buds` 即可打开交互式管理面板；每次启动会自动检测 GitHub 新版本并在顶部提醒，输入 `u`（或选 `11)`）即可一键校验下载并原地热重启更新。
+安装完成后，随时在服务器输入 `buds` 即可打开交互式管理面板；每次启动会自动检测 GitHub 新版本并在顶部提醒，输入 `u`（或选 `12)`）即可一键校验下载并原地热重启更新。
 
 ## 核心功能（纯官方上游，可共存叠加）
 
@@ -20,10 +20,14 @@ curl -fsSL https://raw.githubusercontent.com/Buds-2025/buds/main/buds.sh -o /usr
   - 纯 TCP `443` 伪装标准 HTTPS，绕开家宽 UDP QoS 断流；内置零告警优质目标站与自动测速选优
 - **3) VLESS + WS / XHTTP + TLS + Cloudflare CDN + 优选 IP（官方 `XTLS/Xray-core`）**
   - 适配 Cloudflare 官方 6 个 HTTPS 代理端口（`443 / 2053 / 2083 / 2087 / 2096 / 8443`，默认 `8443`），自动生成 10 年 ECDSA 源站证书（或粘贴 CF Origin 证书）
-- **4) 官方 TCP Brutal v2 加速模块（`HyNetworks/tcp-brutal`，菜单 `8)`）**
+- **4) 节点手动维护与参数修改（菜单 `4)`，无需推倒重装）**
+  - **Hysteria 2 维护**：单独修改主监听 UDP 端口、开启/修改/关闭 UDP 端口跳跃、修改密码、切换伪装/混淆模式与 ECH 开关、切换服务端温和防 QoS 模式（`ignoreClientBandwidth`）、修改伪装反代网址
+  - **VLESS + Reality / CF CDN 维护**：单独修改监听端口、UUID、Reality 目标站点（SNI）/ ShortId / X25519 密钥对、CF 传输路径（Path）与协议切换（WS ↔ XHTTP）
+  - 每次修改均自动校验配置、失败自动回滚备份、引导放行新端口与可选清理旧防火墙规则，并即时输出最新分享链接
+- **5) 官方 TCP Brutal v2 加速模块（`HyNetworks/tcp-brutal`，菜单 `9)`）**
   - 针对 `VLESS + Reality` 等所有 TCP 节点的晚高峰下行提速，**客户端零改动、服务器单边生效**
   - 严格保持系统默认拥塞控制为 `bbr`，支持按目标 IP/网段或全网设速、开机持久化、以及**一键退回原版纯 BBR / 彻底卸载**
-- **客户端导出**：默认输出 v2rayN / 手机端通用分享链接；主菜单 `5)` 支持**按需一键转换为 Clash Verge (Mihomo) 完整配置文件**（默认不输出）。
+- **客户端导出**：主菜单 `5)` 查看 v2rayN / 手机端通用分享链接；主菜单 `6)` 支持**按需一键转换为 Clash Verge (Mihomo) 完整配置文件**（默认不输出）。
 
 ## Cloudflare 优选 IP 快速避坑提醒
 

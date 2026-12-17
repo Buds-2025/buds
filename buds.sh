@@ -12,7 +12,7 @@
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-BUDS_VERSION="1.2.1"
+BUDS_VERSION="1.3.0"
 BUDS_DIR="/etc/buds"
 BUDS_NODES_FILE="${BUDS_DIR}/nodes.json"
 BUDS_BRUTAL_FILE="${BUDS_DIR}/brutal-rules.json"
@@ -544,6 +544,58 @@ PY
       ok "firewalld 已启用，并放行 SSH(${SSH_PORT}/tcp) 及全部已配置的代理端口。"
     else
       warn "未能安装 firewalld，请手动配置防火墙。"
+    fi
+  fi
+}
+
+close_firewall_rule_optional() {
+  local rule="$1"
+  [[ -z "$rule" ]] && return 0
+  [[ "$rule" == "${SSH_PORT}/tcp" ]] && return 0
+
+  local fw
+  fw="$(detect_firewall_backend)"
+  [[ "$fw" == "none" ]] && return 0
+
+  # Skip if still used by any node in nodes.json
+  if [[ -f "$BUDS_NODES_FILE" ]]; then
+    if python3 - "$BUDS_NODES_FILE" "$rule" <<'PY'
+import json, sys
+path, target = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        d = json.load(f)
+except Exception:
+    sys.exit(1)
+used = set()
+if "hy2" in d:
+    p = d["hy2"].get("port")
+    if p: used.add(f"{p}/udp")
+    if d["hy2"].get("tls_mode") == "acme": used.add("80/tcp")
+    pr = d["hy2"].get("hop_range")
+    if pr: used.add(f"{pr.replace('-', ':')}/udp")
+if "reality" in d:
+    p = d["reality"].get("port")
+    if p: used.add(f"{p}/tcp")
+if "cf_cdn" in d:
+    p = d["cf_cdn"].get("port")
+    if p: used.add(f"{p}/tcp")
+sys.exit(0 if target in used else 1)
+PY
+    then
+      return 0
+    fi
+  fi
+
+  local ans
+  read -r -p "是否同时在防火墙 (${fw}) 中关闭旧端口规则 ${rule}？[y/N]: " ans
+  if [[ "${ans,,}" == "y" ]]; then
+    if [[ "$fw" == "ufw" ]]; then
+      ufw delete allow "$rule" >/dev/null 2>&1 && ok "UFW 已移除旧规则: ${rule}" || warn "UFW 移除旧规则 ${rule} 未匹配或已不存在。"
+    elif [[ "$fw" == "firewalld" ]]; then
+      local fspec="${rule/:/-}"
+      firewall-cmd --permanent --remove-port="$fspec" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1 \
+        && ok "firewalld 已移除旧规则: ${fspec}" || warn "firewalld 移除旧规则 ${fspec} 未匹配或已不存在。"
     fi
   fi
 }
@@ -1327,7 +1379,7 @@ PY
 
   echo ""
   print_reality_client_info
-  printf "\n${C_DIM}提示：若晚高峰电信 163 下行偏慢，可在主菜单选 8) 开启官方 TCP Brutal v2 为本节点提速（随时可一键退回原版 BBR）。${C_RESET}\n"
+  printf "\n${C_DIM}提示：若晚高峰电信 163 下行偏慢，可在主菜单选 9) 开启官方 TCP Brutal v2 为本节点提速（随时可一键退回原版 BBR）。${C_RESET}\n"
   prompt_optional_clash
   pause
 }
@@ -1890,6 +1942,1250 @@ manage_tcp_brutal_menu() {
   done
 }
 
+# ------------------------------ Module 5: Node Maintenance --------------------
+hy2_read_live_json() {
+  local live_hop=""
+  live_hop="$(nft list table inet buds_hy2_porthopping 2>/dev/null | sed -nE 's/.*udp dport ([0-9]+-[0-9]+).*/\1/p' | head -n 1 || true)"
+  python3 - "$HY2_CONF" "$BUDS_NODES_FILE" "$HY2_CONF_DIR" "$HY2_DIRECT_MODE" "$live_hop" <<'PY'
+import json, os, re, sys
+
+conf_path, nodes_path, conf_dir, def_mode, live_hop = sys.argv[1:6]
+nodes = {}
+if os.path.exists(nodes_path):
+    try:
+        with open(nodes_path, "r", encoding="utf-8") as f:
+            nodes = json.load(f).get("hy2", {}) or {}
+    except Exception:
+        nodes = {}
+
+cfg_txt = ""
+if os.path.exists(conf_path):
+    with open(conf_path, "r", encoding="utf-8") as f:
+        cfg_txt = f.read()
+
+def get_block(txt, key):
+    m = re.search(rf'(?m)^{re.escape(key)}:\s*\n((?:[ \t]+.*\n|[ \t]*\n)*)', txt)
+    return m.group(1) if m else ""
+
+def strip_q(s):
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    return s
+
+port = int(nodes.get("port") or 443)
+m = re.search(r'(?m)^listen:\s*["\']?(?:[^"\'\s]*:)?(\d+)["\']?', cfg_txt)
+if m:
+    port = int(m.group(1))
+
+acme_blk = get_block(cfg_txt, "acme")
+tls_blk = get_block(cfg_txt, "tls")
+if acme_blk:
+    tls_mode = "acme"
+    dm = re.search(r'(?m)^\s*-\s*([^\s#]+)', acme_blk)
+    em = re.search(r'(?m)^\s*email:\s*([^\s#]+)', acme_blk)
+    domain = strip_q(dm.group(1)) if dm else str(nodes.get("server") or "")
+    email = strip_q(em.group(1)) if em else (f"admin@{domain}" if domain else "admin@example.com")
+    sni = domain or str(nodes.get("sni") or "")
+    cert = ""
+    key = ""
+    insecure = False
+else:
+    tls_mode = "selfsigned"
+    cm = re.search(r'(?m)^\s*cert:\s*([^\n#]+)', tls_blk)
+    km = re.search(r'(?m)^\s*key:\s*([^\n#]+)', tls_blk)
+    cert = strip_q(cm.group(1)) if cm else f"{conf_dir}/server.crt"
+    key = strip_q(km.group(1)) if km else f"{conf_dir}/server.key"
+    domain = str(nodes.get("server") or "")
+    email = ""
+    sni = str(nodes.get("sni") or "www.bing.com")
+    insecure = bool(nodes.get("insecure", True))
+
+auth_blk = get_block(cfg_txt, "auth")
+pm = re.search(r'(?m)^\s*password:\s*(.+?)\s*$', auth_blk)
+password = strip_q(pm.group(1)) if pm else str(nodes.get("password") or "")
+
+obfs_blk = get_block(cfg_txt, "obfs")
+obfs_type = "none"
+obfs_password = ""
+if obfs_blk:
+    tm = re.search(r'(?m)^\s*type:\s*["\']?(salamander|gecko)["\']?', obfs_blk)
+    opm = re.search(r'(?m)^\s*password:\s*(.+?)\s*$', obfs_blk)
+    if tm:
+        obfs_type = tm.group(1)
+    if opm:
+        obfs_password = strip_q(opm.group(1))
+
+ech_blk = get_block(cfg_txt, "ech")
+ech_key_path = f"{conf_dir}/ech.pem"
+ech_val = ""
+if ech_blk:
+    ekm = re.search(r'(?m)^\s*keyPath:\s*([^\n#]+)', ech_blk)
+    if ekm:
+        ech_key_path = strip_q(ekm.group(1))
+    if os.path.exists(ech_key_path):
+        try:
+            et = open(ech_key_path, "r", encoding="utf-8").read()
+            em2 = re.search(r"-----BEGIN ECH CONFIGS-----\s*(.*?)\s*-----END ECH CONFIGS-----", et, re.S)
+            if em2:
+                ech_val = "".join(em2.group(1).split())
+        except Exception:
+            pass
+    if not ech_val:
+        ech_val = str(nodes.get("ech") or "")
+
+icm = re.search(r'(?m)^ignoreClientBandwidth:\s*(true|false)', cfg_txt)
+ignore_cbw = (icm.group(1) == "true") if icm else True
+
+out_blk = get_block(cfg_txt, "outbounds")
+mm = re.search(r'(?m)^\s*mode:\s*(46|64|4|6)\b', out_blk)
+direct_mode = mm.group(1) if mm else def_mode
+
+masq_blk = get_block(cfg_txt, "masquerade")
+um = re.search(r'(?m)^\s*url:\s*(.+?)\s*$', masq_blk)
+masq_url = strip_q(um.group(1)) if um else "https://www.microsoft.com/"
+
+hop_range = live_hop if live_hop else str(nodes.get("hop_range") or "")
+
+print(json.dumps({
+    "server": domain,
+    "port": port,
+    "hop_range": hop_range,
+    "tls_mode": tls_mode,
+    "email": email,
+    "cert": cert,
+    "key": key,
+    "sni": sni,
+    "insecure": insecure,
+    "password": password,
+    "obfs_type": obfs_type,
+    "obfs_password": obfs_password,
+    "ech": ech_val,
+    "ech_key_path": ech_key_path,
+    "ignore_cbw": ignore_cbw,
+    "direct_mode": direct_mode,
+    "masq_url": masq_url
+}, ensure_ascii=False))
+PY
+}
+
+hy2_apply_state_json() {
+  local state_json="$1"
+  local bak="${HY2_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+  cp -a "$HY2_CONF" "$bak" 2>/dev/null || true
+
+  if ! python3 - "$HY2_CONF" "$state_json" <<'PY'
+import json, sys
+
+conf_path = sys.argv[1]
+s = json.loads(sys.argv[2])
+
+lines = [f'listen: ":{int(s["port"])}"', ""]
+if s.get("tls_mode") == "acme":
+    lines += [
+        "acme:",
+        "  domains:",
+        f'    - {s["server"]}',
+        f'  email: {s.get("email") or ("admin@" + s["server"])}',
+        "  type: http",
+    ]
+else:
+    lines += [
+        "tls:",
+        f'  cert: {s.get("cert") or "/etc/hysteria/server.crt"}',
+        f'  key: {s.get("key") or "/etc/hysteria/server.key"}',
+    ]
+
+if s.get("ech") and s.get("obfs_type", "none") == "none":
+    lines += [
+        "",
+        "ech:",
+        f'  keyPath: {s.get("ech_key_path") or "/etc/hysteria/ech.pem"}',
+    ]
+
+lines += [
+    "",
+    "auth:",
+    "  type: password",
+    f'  password: {json.dumps(s["password"], ensure_ascii=False)}',
+]
+
+obfs_t = s.get("obfs_type", "none")
+if obfs_t in ("salamander", "gecko") and s.get("obfs_password"):
+    lines += [
+        "",
+        "obfs:",
+        f"  type: {obfs_t}",
+        f"  {obfs_t}:",
+        f'    password: {json.dumps(s["obfs_password"], ensure_ascii=False)}',
+    ]
+
+icbw = "true" if s.get("ignore_cbw", True) else "false"
+lines += [
+    "",
+    f"ignoreClientBandwidth: {icbw}",
+    "congestion:",
+    "  type: bbr",
+    "  bbrProfile: standard",
+    "",
+    "outbounds:",
+    "  - name: direct",
+    "    type: direct",
+    "    direct:",
+    f'      mode: {s.get("direct_mode") or "4"}',
+    "",
+    "masquerade:",
+    "  type: proxy",
+    "  proxy:",
+    f'    url: {json.dumps(s.get("masq_url") or "https://www.microsoft.com/", ensure_ascii=False)}',
+    "    rewriteHost: true",
+]
+
+with open(conf_path, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+  then
+    err "写入 Hysteria 2 配置失败，已自动回滚原配置。"
+    [[ -f "$bak" ]] && cp -a "$bak" "$HY2_CONF"
+    return 1
+  fi
+
+  chown hysteria:hysteria "$HY2_CONF"
+  chmod 600 "$HY2_CONF"
+
+  info "正在重启 Hysteria 2 并校验服务状态..."
+  systemctl restart hysteria-server.service
+  sleep 2
+  if ! systemctl is-active --quiet hysteria-server.service; then
+    err "Hysteria 2 启动失败，最近日志如下（正在自动回滚原配置）："
+    journalctl -u hysteria-server.service -n 15 --no-pager
+    if [[ -f "$bak" ]]; then
+      cp -a "$bak" "$HY2_CONF"
+      chown hysteria:hysteria "$HY2_CONF"
+      chmod 600 "$HY2_CONF"
+      systemctl restart hysteria-server.service >/dev/null 2>&1 || true
+      warn "已回滚并恢复旧的 Hysteria 2 配置。"
+    fi
+    return 1
+  fi
+
+  local node_payload
+  node_payload="$(python3 - "$state_json" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+print(json.dumps({
+    "server": s["server"],
+    "port": int(s["port"]),
+    "hop_range": s.get("hop_range", ""),
+    "password": s["password"],
+    "obfs_type": s.get("obfs_type", "none"),
+    "obfs_password": s.get("obfs_password", "") if s.get("obfs_type", "none") != "none" else "",
+    "sni": s["sni"],
+    "tls_mode": s.get("tls_mode", "acme"),
+    "insecure": bool(s.get("insecure", False)),
+    "ech": s.get("ech", "") if s.get("obfs_type", "none") == "none" else ""
+}, ensure_ascii=False))
+PY
+  )"
+  node_set "hy2" "$node_payload"
+  ok "Hysteria 2 配置已更新并生效！"
+  return 0
+}
+
+maintain_hysteria2_menu() {
+  if [[ ! -f "$HY2_CONF" ]]; then
+    warn "未检测到 Hysteria 2 配置文件 (${HY2_CONF})，请先在主菜单选 1) 完成首次部署。"
+    pause
+    return 0
+  fi
+
+  while true; do
+    local st_json
+    st_json="$(hy2_read_live_json)"
+    local srv port hop pw obfs_t obfs_p ech_v icbw masq dmode tls_m
+    read -r srv port hop obfs_t icbw dmode tls_m < <(python3 - "$st_json" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+print(
+    s.get("server") or "-",
+    s.get("port") or "-",
+    s.get("hop_range") or "NONE",
+    s.get("obfs_type") or "none",
+    "true" if s.get("ignore_cbw", True) else "false",
+    s.get("direct_mode") or "4",
+    s.get("tls_mode") or "acme"
+)
+PY
+    )
+    pw="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("password",""))' "$st_json")"
+    obfs_p="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("obfs_password",""))' "$st_json")"
+    ech_v="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("ech",""))' "$st_json")"
+    masq="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("masq_url",""))' "$st_json")"
+
+    local hop_disp obfs_disp icbw_disp
+    if [[ "$hop" == "NONE" || -z "$hop" ]]; then
+      hop=""
+      hop_disp="${C_YELLOW}未启用（单端口，建议开启防 QoS）${C_RESET}"
+    else
+      hop_disp="${C_GREEN}${hop} -> :${port}${C_RESET}"
+    fi
+    case "$obfs_t" in
+      salamander) obfs_disp="${C_YELLOW}Salamander 混淆${C_RESET}" ;;
+      gecko)      obfs_disp="${C_YELLOW}Gecko 实验性混淆${C_RESET}" ;;
+      *)          obfs_disp="${C_GREEN}纯 HTTP/3 伪装${C_RESET} | ECH: $( [[ -n "$ech_v" ]] && printf "${C_GREEN}已开启${C_RESET}" || printf "${C_DIM}未开启${C_RESET}" )" ;;
+    esac
+    if [[ "$icbw" == "true" ]]; then
+      icbw_disp="${C_GREEN}温和防 QoS (ignoreClientBandwidth=true + BBR)${C_RESET}"
+    else
+      icbw_disp="${C_YELLOW}允许客户端 Brutal (ignoreClientBandwidth=false)${C_RESET}"
+    fi
+
+    clear 2>/dev/null || true
+    title "Hysteria 2 手动维护与参数修改"
+    printf "  运行状态 : %b  |  域名/地址: ${C_GREEN}%s${C_RESET} (%s)\n" "$(status_badge hysteria-server.service)" "$srv" "$tls_m"
+    printf "  监听端口 : ${C_CYAN}UDP %s${C_RESET}  |  端口跳跃: %b\n" "$port" "$hop_disp"
+    printf "  认证密码 : ${C_YELLOW}%s${C_RESET}\n" "$pw"
+    printf "  伪装模式 : %b\n" "$obfs_disp"
+    printf "  拥塞保护 : %b\n" "$icbw_disp"
+    printf "  伪装反代 : ${C_DIM}%s${C_RESET}  |  出站栈: mode=%s\n" "$masq" "$dmode"
+    hr
+    printf "  ${C_CYAN}1)${C_RESET} 修改主监听 UDP 端口（自动检测占用、放行防火墙并同步端口跳跃转发）\n"
+    printf "  ${C_CYAN}2)${C_RESET} 设置 / 修改 / 关闭 UDP 端口跳跃（推荐 24300-24400 缓解单端口 QoS）\n"
+    printf "  ${C_CYAN}3)${C_RESET} 修改认证密码（手动输入或一键随机生成）\n"
+    printf "  ${C_CYAN}4)${C_RESET} 切换伪装 / 混淆模式（纯 HTTP/3 / Salamander / Gecko）与 ECH 开关\n"
+    printf "  ${C_CYAN}5)${C_RESET} 切换服务端拥塞保护模式（温和 BBR 防 QoS ↔ 允许客户端 Brutal）\n"
+    printf "  ${C_CYAN}6)${C_RESET} 修改伪装反代目标网址（masquerade）\n"
+    printf "  ${C_CYAN}7)${C_RESET} 重启 Hysteria 2 服务并查看最新分享链接 / 导出 Clash\n"
+    printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n"
+    hr
+    local mc
+    read -r -p "请选择 [0-7]: " mc
+    case "$mc" in
+      1)
+        echo ""
+        printf "${C_BOLD}【修改 Hysteria 2 主监听 UDP 端口】${C_RESET}\n"
+        printf "  ${C_DIM}当前端口: UDP %s | 合法范围: 1–65535（推荐 443 或高位端口如 24300 / 25635）。${C_RESET}\n" "$port"
+        local new_port
+        while true; do
+          read -r -p "请输入新的主 UDP 端口（输入 0 取消）: " new_port
+          [[ -z "$new_port" || "$new_port" == "0" ]] && { new_port=""; break; }
+          if ! validate_port "$new_port"; then
+            err "端口无效，请输入 1–65535 之间的数字。"
+            continue
+          fi
+          if [[ "$new_port" == "$port" ]]; then
+            warn "新端口与当前端口 (${port}) 相同，无需修改。"
+            new_port=""
+            break
+          fi
+          if check_port_occupancy udp "$new_port"; then
+            read -r -p "UDP ${new_port} 已被占用，确认仍要切换？[y/N]: " c
+            [[ "${c,,}" == "y" ]] && break
+          else
+            ok "UDP ${new_port} 当前空闲。"
+            break
+          fi
+        done
+        if [[ -n "$new_port" ]]; then
+          local upd_json
+          upd_json="$(python3 - "$st_json" "$new_port" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+s["port"] = int(sys.argv[2])
+print(json.dumps(s, ensure_ascii=False))
+PY
+          )"
+          open_firewall_ports "${new_port}/udp"
+          if hy2_apply_state_json "$upd_json"; then
+            if [[ -n "$hop" && "$hop" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+              setup_hy2_porthopping "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$new_port"
+            fi
+            close_firewall_rule_optional "${port}/udp"
+            echo ""
+            print_hy2_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      2)
+        echo ""
+        printf "${C_BOLD}【设置 / 修改 / 关闭 UDP 端口跳跃（Port Hopping）】${C_RESET}\n"
+        printf "  ${C_DIM}当前状态: %s | 主监听端口: UDP %s\n" "${hop:-未启用}" "$port"
+        printf "  说明：端口跳跃可让客户端定期切换目标 UDP 端口，有效缓解单端口 UDP 限速/QoS。\n"
+        printf "       推荐小段（如 24300-24400），合法上限 65535，避开其他已监听的 UDP 服务。${C_RESET}\n"
+        printf "  ${C_CYAN}1)${C_RESET} 开启或修改端口跳跃范围 [推荐]\n"
+        printf "  ${C_CYAN}2)${C_RESET} 关闭端口跳跃（仅保留单端口 UDP %s）\n" "$port"
+        printf "  ${C_CYAN}0)${C_RESET} 取消返回\n"
+        local hc
+        read -r -p "请选择 [0-2]: " hc
+        if [[ "$hc" == "1" ]]; then
+          local new_hop h_start h_end def_hop="${hop:-24300-24400}"
+          while true; do
+            read -r -p "请输入端口跳跃范围（格式 起始-结束，输入 0 取消）[默认 ${def_hop}]: " new_hop
+            [[ "$new_hop" == "0" ]] && { new_hop=""; break; }
+            new_hop="${new_hop:-$def_hop}"
+            if [[ "$new_hop" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+              h_start="${BASH_REMATCH[1]}"
+              h_end="${BASH_REMATCH[2]}"
+              if validate_port "$h_start" && validate_port "$h_end" && (( h_start < h_end )); then
+                break
+              fi
+            fi
+            err "格式错误，请输入如 24300-24400（1–65535 且起始端口小于结束端口）。"
+          done
+          if [[ -n "$new_hop" ]]; then
+            open_firewall_ports "${h_start}:${h_end}/udp"
+            if setup_hy2_porthopping "$h_start" "$h_end" "$port"; then
+              local node_payload
+              node_payload="$(python3 - "$st_json" "$new_hop" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+print(json.dumps({
+    "server": s["server"],
+    "port": int(s["port"]),
+    "hop_range": sys.argv[2],
+    "password": s["password"],
+    "obfs_type": s.get("obfs_type", "none"),
+    "obfs_password": s.get("obfs_password", "") if s.get("obfs_type", "none") != "none" else "",
+    "sni": s["sni"],
+    "tls_mode": s.get("tls_mode", "acme"),
+    "insecure": bool(s.get("insecure", False)),
+    "ech": s.get("ech", "") if s.get("obfs_type", "none") == "none" else ""
+}, ensure_ascii=False))
+PY
+              )"
+              node_set "hy2" "$node_payload"
+              if [[ -n "$hop" && "$hop" != "$new_hop" ]]; then
+                close_firewall_rule_optional "${hop/-/:}/udp"
+              fi
+              echo ""
+              print_hy2_client_info
+              prompt_optional_clash
+            fi
+          fi
+        elif [[ "$hc" == "2" ]]; then
+          clear_hy2_porthopping
+          local node_payload
+          node_payload="$(python3 - "$st_json" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+print(json.dumps({
+    "server": s["server"],
+    "port": int(s["port"]),
+    "hop_range": "",
+    "password": s["password"],
+    "obfs_type": s.get("obfs_type", "none"),
+    "obfs_password": s.get("obfs_password", "") if s.get("obfs_type", "none") != "none" else "",
+    "sni": s["sni"],
+    "tls_mode": s.get("tls_mode", "acme"),
+    "insecure": bool(s.get("insecure", False)),
+    "ech": s.get("ech", "") if s.get("obfs_type", "none") == "none" else ""
+}, ensure_ascii=False))
+PY
+          )"
+          node_set "hy2" "$node_payload"
+          ok "已关闭 UDP 端口跳跃，当前仅使用主端口 UDP ${port}。"
+          [[ -n "$hop" ]] && close_firewall_rule_optional "${hop/-/:}/udp"
+          echo ""
+          print_hy2_client_info
+          prompt_optional_clash
+        fi
+        pause
+        ;;
+      3)
+        echo ""
+        printf "${C_BOLD}【修改 Hysteria 2 认证密码】${C_RESET}\n"
+        printf "  ${C_DIM}当前密码: %s${C_RESET}\n" "$pw"
+        local def_pw new_pw
+        def_pw="$(gen_rand_pass)"
+        read -r -p "请输入新密码 [回车使用随机 ${def_pw}，输入 0 取消]: " new_pw
+        if [[ "$new_pw" != "0" ]]; then
+          new_pw="${new_pw:-$def_pw}"
+          local upd_json
+          upd_json="$(python3 - "$st_json" "$new_pw" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+s["password"] = sys.argv[2]
+print(json.dumps(s, ensure_ascii=False))
+PY
+          )"
+          if hy2_apply_state_json "$upd_json"; then
+            echo ""
+            print_hy2_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      4)
+        echo ""
+        printf "${C_BOLD}【切换伪装 / 混淆模式与 ECH 开关】${C_RESET}\n"
+        printf "  ${C_CYAN}1)${C_RESET} 纯 HTTP/3 伪装（无混淆，推荐，保留官方 Chrome 指纹模仿 + 可选 ECH）\n"
+        printf "  ${C_CYAN}2)${C_RESET} Salamander 混淆（全随机字节，仅适合只封 QUIC 但放行普通 UDP 的网络）\n"
+        printf "  ${C_CYAN}3)${C_RESET} Gecko 混淆（实验性，仅官方原版客户端支持，Clash 暂不支持）\n"
+        printf "  ${C_CYAN}0)${C_RESET} 取消返回\n"
+        local oc new_obfs_t="" new_obfs_p="" new_ech="$ech_v"
+        read -r -p "请选择 [0-3]: " oc
+        case "$oc" in
+          1)
+            new_obfs_t="none"
+            new_obfs_p=""
+            echo ""
+            printf "  ${C_BOLD}ECH（Encrypted Client Hello 加密 SNI）设置：${C_RESET}\n"
+            printf "    ${C_CYAN}1)${C_RESET} 开启 / 重新生成 ECH 密钥（默认外层伪装域名 cloudflare-ech.com）\n"
+            printf "    ${C_CYAN}2)${C_RESET} 关闭 ECH（兼容性最高，排查第三方客户端 ECH 解析异常时可选）\n"
+            if [[ -n "$ech_v" ]]; then
+              printf "    ${C_CYAN}3)${C_RESET} 保持当前已开启的 ECH 密钥不变\n"
+            fi
+            local ec
+            read -r -p "  请选择 [默认 2]: " ec
+            ec="${ec:-2}"
+            if [[ "$ec" == "1" ]]; then
+              local ech_pub
+              read -r -p "  请输入 ECH 外层伪装域名 [默认 cloudflare-ech.com]: " ech_pub
+              ech_pub="${ech_pub:-cloudflare-ech.com}"
+              if "$HY2_BIN" ech --public-name "$ech_pub" -o "${HY2_CONF_DIR}/ech.pem" --overwrite >/dev/null 2>&1; then
+                chown hysteria:hysteria "${HY2_CONF_DIR}/ech.pem"
+                chmod 600 "${HY2_CONF_DIR}/ech.pem"
+                new_ech="$(python3 - "${HY2_CONF_DIR}/ech.pem" <<'PY'
+import re, sys
+txt = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r"-----BEGIN ECH CONFIGS-----\s*(.*?)\s*-----END ECH CONFIGS-----", txt, re.S)
+if m: print("".join(m.group(1).split()))
+PY
+                )"
+                ok "已生成新 ECH 密钥 (${HY2_CONF_DIR}/ech.pem)，外层伪装域名: ${ech_pub}"
+              else
+                err "生成 ECH 密钥失败，已取消更改。"
+                new_obfs_t=""
+              fi
+            elif [[ "$ec" == "2" ]]; then
+              new_ech=""
+            elif [[ "$ec" == "3" && -n "$ech_v" ]]; then
+              new_ech="$ech_v"
+            else
+              new_ech=""
+            fi
+            ;;
+          2|3)
+            [[ "$oc" == "2" ]] && new_obfs_t="salamander" || new_obfs_t="gecko"
+            local def_op
+            def_op="$(gen_rand_pass)"
+            read -r -p "请输入 ${new_obfs_t} 混淆密码 [回车使用随机 ${def_op}]: " new_obfs_p
+            new_obfs_p="${new_obfs_p:-$def_op}"
+            new_ech=""
+            ;;
+          *) new_obfs_t="" ;;
+        esac
+        if [[ -n "$new_obfs_t" ]]; then
+          local upd_json
+          upd_json="$(python3 - "$st_json" "$new_obfs_t" "$new_obfs_p" "$new_ech" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+s["obfs_type"] = sys.argv[2]
+s["obfs_password"] = sys.argv[3]
+s["ech"] = sys.argv[4]
+print(json.dumps(s, ensure_ascii=False))
+PY
+          )"
+          if hy2_apply_state_json "$upd_json"; then
+            echo ""
+            print_hy2_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      5)
+        echo ""
+        printf "${C_BOLD}【切换服务端拥塞保护模式】${C_RESET}\n"
+        printf "  ${C_CYAN}1)${C_RESET} 服务端温和防 QoS 模式（ignoreClientBandwidth: true + BBR，忽略客户端高 Brutal 申报）[推荐]\n"
+        printf "  ${C_CYAN}2)${C_RESET} 允许客户端自由协商 Brutal / BBR（ignoreClientBandwidth: false）\n"
+        printf "  ${C_CYAN}0)${C_RESET} 取消返回\n"
+        local bc new_icbw=""
+        read -r -p "请选择 [0-2]: " bc
+        [[ "$bc" == "1" ]] && new_icbw="true"
+        [[ "$bc" == "2" ]] && new_icbw="false"
+        if [[ -n "$new_icbw" ]]; then
+          local upd_json
+          upd_json="$(python3 - "$st_json" "$new_icbw" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+s["ignore_cbw"] = (sys.argv[2] == "true")
+print(json.dumps(s, ensure_ascii=False))
+PY
+          )"
+          if hy2_apply_state_json "$upd_json"; then
+            ok "服务端拥塞保护模式已切换为 ignoreClientBandwidth=${new_icbw}（客户端链接无需更换）。"
+          fi
+        fi
+        pause
+        ;;
+      6)
+        echo ""
+        printf "${C_BOLD}【修改 HTTP/3 伪装反代目标网址】${C_RESET}\n"
+        printf "  ${C_DIM}当前反代地址: %s${C_RESET}\n" "$masq"
+        local new_masq
+        read -r -p "请输入新的伪装反代网址（如 https://www.bing.com/，输入 0 取消）: " new_masq
+        new_masq="$(printf '%s' "$new_masq" | tr -d '[:space:]')"
+        if [[ -n "$new_masq" && "$new_masq" != "0" ]]; then
+          if [[ "$new_masq" != http://* && "$new_masq" != https://* ]]; then
+            err "网址必须以 http:// 或 https:// 开头。"
+          else
+            local upd_json
+            upd_json="$(python3 - "$st_json" "$new_masq" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+s["masq_url"] = sys.argv[2]
+print(json.dumps(s, ensure_ascii=False))
+PY
+            )"
+            hy2_apply_state_json "$upd_json" || true
+          fi
+        fi
+        pause
+        ;;
+      7)
+        systemctl restart hysteria-server.service
+        sleep 1
+        if systemctl is-active --quiet hysteria-server.service; then
+          ok "Hysteria 2 已重启运行。"
+        else
+          err "Hysteria 2 启动异常，请检查日志。"
+        fi
+        echo ""
+        print_hy2_client_info
+        prompt_optional_clash
+        pause
+        ;;
+      0) return 0 ;;
+      *) warn "无效选项。"; sleep 1 ;;
+    esac
+  done
+}
+
+xray_apply_and_restart() {
+  local bak="$1"
+  chown xray:xray "$XRAY_CONF"
+  chmod 600 "$XRAY_CONF"
+  if ! "$XRAY_BIN" run -test -config "$XRAY_CONF" >/dev/null 2>&1; then
+    err "Xray 配置校验失败，正在自动回滚原配置："
+    "$XRAY_BIN" run -test -config "$XRAY_CONF" || true
+    [[ -f "$bak" ]] && cp -a "$bak" "$XRAY_CONF" && chown xray:xray "$XRAY_CONF" && chmod 600 "$XRAY_CONF"
+    return 1
+  fi
+  systemctl restart xray.service
+  sleep 1
+  if ! systemctl is-active --quiet xray.service; then
+    err "Xray 启动失败，正在自动回滚原配置："
+    journalctl -u xray.service -n 15 --no-pager
+    if [[ -f "$bak" ]]; then
+      cp -a "$bak" "$XRAY_CONF"
+      chown xray:xray "$XRAY_CONF"
+      chmod 600 "$XRAY_CONF"
+      systemctl restart xray.service >/dev/null 2>&1 || true
+      warn "已回滚并恢复旧的 Xray 配置。"
+    fi
+    return 1
+  fi
+  ok "Xray 配置校验通过并已重启生效！"
+  return 0
+}
+
+xray_read_reality_json() {
+  local primary_ip
+  primary_ip="$(server_primary_ip)"
+  python3 - "$XRAY_CONF" "$BUDS_NODES_FILE" "$primary_ip" <<'PY'
+import json, os, sys
+xconf, nfile, pip = sys.argv[1:4]
+if not os.path.exists(xconf):
+    sys.exit(1)
+with open(xconf, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+ib = next((i for i in cfg.get("inbounds", []) if i.get("tag") == "vless-reality-in"), None)
+if not ib:
+    sys.exit(1)
+nodes = {}
+if os.path.exists(nfile):
+    try:
+        with open(nfile, "r", encoding="utf-8") as f:
+            nodes = json.load(f).get("reality", {}) or {}
+    except Exception:
+        nodes = {}
+rs = ib.get("streamSettings", {}).get("realitySettings", {})
+clients = ib.get("settings", {}).get("clients", [])
+uuid = clients[0].get("id", "") if clients else str(nodes.get("uuid") or "")
+sni = (rs.get("serverNames") or [nodes.get("sni") or "www.oracle.com"])[0]
+sid = (rs.get("shortIds") or [nodes.get("short_id") or ""])[0]
+print(json.dumps({
+    "server": str(nodes.get("server") or pip),
+    "port": int(ib.get("port") or 443),
+    "uuid": uuid,
+    "sni": sni,
+    "private_key": rs.get("privateKey", ""),
+    "public_key": str(nodes.get("public_key") or ""),
+    "short_id": sid,
+    "fp": str(nodes.get("fp") or "chrome")
+}, ensure_ascii=False))
+PY
+}
+
+maintain_reality_menu() {
+  if [[ ! -f "$XRAY_CONF" ]] || ! xray_read_reality_json >/dev/null 2>&1; then
+    warn "未检测到已部署的 VLESS + Reality 节点，请先在主菜单选 2) 完成首次部署。"
+    pause
+    return 0
+  fi
+
+  while true; do
+    local rjson
+    rjson="$(xray_read_reality_json)" || return 0
+    local srv port uuid sni priv pub sid fp
+    read -r srv port uuid sni sid fp < <(python3 - "$rjson" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])
+print(r["server"] or "-", r["port"], r["uuid"], r["sni"], r["short_id"], r["fp"])
+PY
+    )
+    priv="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("private_key",""))' "$rjson")"
+    pub="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("public_key",""))' "$rjson")"
+    if [[ -z "$pub" && -n "$priv" && -x "$XRAY_BIN" ]]; then
+      pub="$("$XRAY_BIN" x25519 -i "$priv" 2>/dev/null | awk -F': *' '/Public|Password/{print $2; exit}' || true)"
+    fi
+
+    clear 2>/dev/null || true
+    title "VLESS + Reality (TCP) 手动维护与参数修改"
+    printf "  运行状态 : %b  |  服务器 IP: ${C_GREEN}%s${C_RESET}\n" "$(status_badge xray.service)" "$srv"
+    printf "  监听端口 : ${C_CYAN}TCP %s${C_RESET}\n" "$port"
+    printf "  UUID     : ${C_YELLOW}%s${C_RESET}\n" "$uuid"
+    printf "  伪装 SNI : ${C_GREEN}%s${C_RESET} (target: %s:443)\n" "$sni" "$sni"
+    printf "  ShortId  : ${C_YELLOW}%s${C_RESET}  |  PublicKey: ${C_DIM}%s${C_RESET}\n" "$sid" "${pub:-未知}"
+    hr
+    printf "  ${C_CYAN}1)${C_RESET} 修改监听 TCP 端口（自动检测占用与放行防火墙）\n"
+    printf "  ${C_CYAN}2)${C_RESET} 修改 UUID（手动输入或一键随机生成）\n"
+    printf "  ${C_CYAN}3)${C_RESET} 更换 Reality 伪装目标站点（SNI，支持自动测速选优）\n"
+    printf "  ${C_CYAN}4)${C_RESET} 重置 ShortId 或重新生成 X25519 密钥对（PrivateKey / PublicKey）\n"
+    printf "  ${C_CYAN}5)${C_RESET} 重启 Xray 服务并查看最新分享链接 / 导出 Clash\n"
+    printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n"
+    hr
+    local rc
+    read -r -p "请选择 [0-5]: " rc
+    case "$rc" in
+      1)
+        echo ""
+        printf "${C_BOLD}【修改 VLESS + Reality 监听 TCP 端口】${C_RESET}\n"
+        printf "  ${C_DIM}当前端口: TCP %s | 推荐 443（最隐蔽），或 8443 / 2053 / 2083 / 4433 等。${C_RESET}\n" "$port"
+        local new_p=""
+        while true; do
+          read -r -p "请输入新 TCP 端口（输入 0 取消）: " new_p
+          [[ -z "$new_p" || "$new_p" == "0" ]] && { new_p=""; break; }
+          if ! validate_port "$new_p"; then
+            err "端口无效，请输入 1–65535 之间的数字。"
+            continue
+          fi
+          [[ "$new_p" == "$port" ]] && { warn "新端口与当前端口相同。"; new_p=""; break; }
+          if check_port_occupancy tcp "$new_p"; then
+            read -r -p "TCP ${new_p} 已被占用，确认仍要切换？[y/N]: " c
+            [[ "${c,,}" == "y" ]] && break
+          else
+            ok "TCP ${new_p} 当前空闲。"
+            break
+          fi
+        done
+        if [[ -n "$new_p" ]]; then
+          local bak="${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+          cp -a "$XRAY_CONF" "$bak"
+          python3 - "$XRAY_CONF" "$new_p" <<'PY'
+import json, sys
+p, np = sys.argv[1], int(sys.argv[2])
+cfg = json.load(open(p, "r", encoding="utf-8"))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") == "vless-reality-in":
+        ib["port"] = np
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=2)
+PY
+          open_firewall_ports "${new_p}/tcp"
+          if xray_apply_and_restart "$bak"; then
+            node_set "reality" "$(python3 - "$srv" "$new_p" "$uuid" "$sni" "$pub" "$sid" "$fp" <<'PY'
+import json, sys
+print(json.dumps({"server": sys.argv[1], "port": int(sys.argv[2]), "uuid": sys.argv[3], "sni": sys.argv[4], "public_key": sys.argv[5], "short_id": sys.argv[6], "fp": sys.argv[7]}))
+PY
+            )"
+            close_firewall_rule_optional "${port}/tcp"
+            echo ""
+            print_reality_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      2)
+        echo ""
+        printf "${C_BOLD}【修改 VLESS + Reality UUID】${C_RESET}\n"
+        printf "  ${C_DIM}当前 UUID: %s${C_RESET}\n" "$uuid"
+        local def_u new_u
+        def_u="$("$XRAY_BIN" uuid)"
+        read -r -p "请输入新 UUID [回车使用随机 ${def_u}，输入 0 取消]: " new_u
+        if [[ "$new_u" != "0" ]]; then
+          new_u="${new_u:-$def_u}"
+          local bak="${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+          cp -a "$XRAY_CONF" "$bak"
+          python3 - "$XRAY_CONF" "$new_u" <<'PY'
+import json, sys
+p, nu = sys.argv[1], sys.argv[2]
+cfg = json.load(open(p, "r", encoding="utf-8"))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") == "vless-reality-in":
+        ib["settings"]["clients"] = [{"id": nu, "flow": "xtls-rprx-vision"}]
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=2)
+PY
+          if xray_apply_and_restart "$bak"; then
+            node_set "reality" "$(python3 - "$srv" "$port" "$new_u" "$sni" "$pub" "$sid" "$fp" <<'PY'
+import json, sys
+print(json.dumps({"server": sys.argv[1], "port": int(sys.argv[2]), "uuid": sys.argv[3], "sni": sys.argv[4], "public_key": sys.argv[5], "short_id": sys.argv[6], "fp": sys.argv[7]}))
+PY
+            )"
+            echo ""
+            print_reality_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      3)
+        echo ""
+        printf "${C_BOLD}【更换 Reality 伪装目标站点（SNI）】${C_RESET}\n"
+        printf "  ${C_DIM}当前 SNI: %s${C_RESET}\n" "$sni"
+        printf "  ${C_CYAN}1)${C_RESET} www.oracle.com\n"
+        printf "  ${C_CYAN}2)${C_RESET} www.cisco.com\n"
+        printf "  ${C_CYAN}3)${C_RESET} www.dell.com\n"
+        printf "  ${C_CYAN}4)${C_RESET} addons.mozilla.org\n"
+        printf "  ${C_CYAN}5)${C_RESET} www.redhat.com\n"
+        printf "  ${C_CYAN}6)${C_RESET} 自动实测上述 5 个站点延迟并选最快\n"
+        printf "  ${C_CYAN}7)${C_RESET} 手动输入自定义目标域名\n"
+        printf "  ${C_CYAN}0)${C_RESET} 取消返回\n"
+        local sc new_sni=""
+        read -r -p "请选择 [0-7]: " sc
+        case "$sc" in
+          1) new_sni="www.oracle.com" ;;
+          2) new_sni="www.cisco.com" ;;
+          3) new_sni="www.dell.com" ;;
+          4) new_sni="addons.mozilla.org" ;;
+          5) new_sni="www.redhat.com" ;;
+          6)
+            local best_h="www.oracle.com" best_r="999"
+            for h in www.oracle.com www.cisco.com www.dell.com addons.mozilla.org www.redhat.com; do
+              local rtt
+              rtt="$(curl -o /dev/null -s -w "%{time_connect}" --connect-timeout 3 "https://${h}" 2>/dev/null || echo "999")"
+              probe_reality_target "$h"
+              if python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) < float(sys.argv[2]) else 1)" "$rtt" "$best_r" 2>/dev/null; then
+                best_r="$rtt"; best_h="$h"
+              fi
+            done
+            new_sni="$best_h"
+            ok "自动选定最快目标站: ${new_sni} (${best_r}s)"
+            ;;
+          7)
+            read -r -p "请输入自定义目标域名（不带 https://）: " new_sni
+            new_sni="$(printf '%s' "$new_sni" | tr -d '[:space:]')"
+            [[ -n "$new_sni" ]] && probe_reality_target "$new_sni"
+            ;;
+        esac
+        if [[ -n "$new_sni" ]]; then
+          local bak="${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+          cp -a "$XRAY_CONF" "$bak"
+          python3 - "$XRAY_CONF" "$new_sni" <<'PY'
+import json, sys
+p, ns = sys.argv[1], sys.argv[2]
+cfg = json.load(open(p, "r", encoding="utf-8"))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") == "vless-reality-in":
+        rs = ib["streamSettings"]["realitySettings"]
+        rs["target"] = f"{ns}:443"
+        rs["serverNames"] = [ns]
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=2)
+PY
+          if xray_apply_and_restart "$bak"; then
+            node_set "reality" "$(python3 - "$srv" "$port" "$uuid" "$new_sni" "$pub" "$sid" "$fp" <<'PY'
+import json, sys
+print(json.dumps({"server": sys.argv[1], "port": int(sys.argv[2]), "uuid": sys.argv[3], "sni": sys.argv[4], "public_key": sys.argv[5], "short_id": sys.argv[6], "fp": sys.argv[7]}))
+PY
+            )"
+            echo ""
+            print_reality_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      4)
+        echo ""
+        printf "${C_BOLD}【重置 ShortId / 重新生成 X25519 密钥对】${C_RESET}\n"
+        printf "  ${C_CYAN}1)${C_RESET} 仅修改 / 随机重置 ShortId（保持原有密钥对不变）\n"
+        printf "  ${C_CYAN}2)${C_RESET} 重新生成全新 X25519 密钥对（PrivateKey + PublicKey）并同步重置 ShortId\n"
+        printf "  ${C_CYAN}0)${C_RESET} 取消返回\n"
+        local kc new_priv="$priv" new_pub="$pub" new_sid=""
+        read -r -p "请选择 [0-2]: " kc
+        if [[ "$kc" == "1" ]]; then
+          local def_s
+          def_s="$(openssl rand -hex 8)"
+          read -r -p "请输入新 ShortId（1–16位十六进制）[回车使用随机 ${def_s}]: " new_sid
+          new_sid="${new_sid:-$def_s}"
+        elif [[ "$kc" == "2" ]]; then
+          local xo
+          xo="$("$XRAY_BIN" x25519)"
+          new_priv="$(printf '%s\n' "$xo" | awk -F': *' '/Private/{print $2; exit}')"
+          new_pub="$(printf '%s\n' "$xo" | awk -F': *' '/Public|Password/{print $2; exit}')"
+          new_sid="$(openssl rand -hex 8)"
+          ok "已生成全新 X25519 密钥对与 ShortId (${new_sid})。"
+        fi
+        if [[ -n "$new_sid" ]]; then
+          local bak="${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+          cp -a "$XRAY_CONF" "$bak"
+          python3 - "$XRAY_CONF" "$new_priv" "$new_sid" <<'PY'
+import json, sys
+p, pk, sid = sys.argv[1], sys.argv[2], sys.argv[3]
+cfg = json.load(open(p, "r", encoding="utf-8"))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") == "vless-reality-in":
+        rs = ib["streamSettings"]["realitySettings"]
+        rs["privateKey"] = pk
+        rs["shortIds"] = [sid]
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=2)
+PY
+          if xray_apply_and_restart "$bak"; then
+            node_set "reality" "$(python3 - "$srv" "$port" "$uuid" "$sni" "$new_pub" "$new_sid" "$fp" <<'PY'
+import json, sys
+print(json.dumps({"server": sys.argv[1], "port": int(sys.argv[2]), "uuid": sys.argv[3], "sni": sys.argv[4], "public_key": sys.argv[5], "short_id": sys.argv[6], "fp": sys.argv[7]}))
+PY
+            )"
+            echo ""
+            print_reality_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      5)
+        systemctl restart xray.service
+        sleep 1
+        systemctl is-active --quiet xray.service && ok "Xray 服务已重启运行。" || err "Xray 启动异常，请检查日志。"
+        echo ""
+        print_reality_client_info
+        prompt_optional_clash
+        pause
+        ;;
+      0) return 0 ;;
+      *) warn "无效选项。"; sleep 1 ;;
+    esac
+  done
+}
+
+xray_read_cf_json() {
+  python3 - "$XRAY_CONF" "$BUDS_NODES_FILE" <<'PY'
+import json, os, sys
+xconf, nfile = sys.argv[1:3]
+if not os.path.exists(xconf):
+    sys.exit(1)
+with open(xconf, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+ib = next((i for i in cfg.get("inbounds", []) if i.get("tag") in ("vless-cf-in", "vless-cf-ws-in")), None)
+if not ib:
+    sys.exit(1)
+nodes = {}
+if os.path.exists(nfile):
+    try:
+        with open(nfile, "r", encoding="utf-8") as f:
+            nodes = json.load(f).get("cf_cdn", {}) or {}
+    except Exception:
+        nodes = {}
+ss = ib.get("streamSettings", {})
+tr = ss.get("network", str(nodes.get("transport") or "ws"))
+if tr == "xhttp":
+    sub = ss.get("xhttpSettings", {})
+else:
+    sub = ss.get("wsSettings", {})
+clients = ib.get("settings", {}).get("clients", [])
+uuid = clients[0].get("id", "") if clients else str(nodes.get("uuid") or "")
+print(json.dumps({
+    "domain": str(sub.get("host") or nodes.get("domain") or ""),
+    "port": int(ib.get("port") or 8443),
+    "uuid": uuid,
+    "transport": tr,
+    "path": str(sub.get("path") or nodes.get("path") or "/ws"),
+    "fp": str(nodes.get("fp") or "chrome")
+}, ensure_ascii=False))
+PY
+}
+
+maintain_cf_menu() {
+  if [[ ! -f "$XRAY_CONF" ]] || ! xray_read_cf_json >/dev/null 2>&1; then
+    warn "未检测到已部署的 VLESS + Cloudflare CDN 节点，请先在主菜单选 3) 完成首次部署。"
+    pause
+    return 0
+  fi
+
+  while true; do
+    local cjson
+    cjson="$(xray_read_cf_json)" || return 0
+    local dom port uuid tr path fp
+    read -r dom port uuid tr path fp < <(python3 - "$cjson" <<'PY'
+import json, sys
+c = json.loads(sys.argv[1])
+print(c["domain"] or "-", c["port"], c["uuid"], c["transport"], c["path"], c["fp"])
+PY
+    )
+
+    clear 2>/dev/null || true
+    title "VLESS + Cloudflare CDN 手动维护与参数修改"
+    printf "  运行状态 : %b  |  绑定域名: ${C_GREEN}%s${C_RESET}\n" "$(status_badge xray.service)" "$dom"
+    printf "  监听端口 : ${C_CYAN}TCP %s${C_RESET}（CF 支持 HTTPS 端口: 443 / 2053 / 2083 / 2087 / 2096 / 8443）\n" "$port"
+    printf "  传输协议 : ${C_GREEN}%s${C_RESET}  |  传输路径: ${C_YELLOW}%s${C_RESET}\n" "${tr^^}" "$path"
+    printf "  UUID     : ${C_YELLOW}%s${C_RESET}\n" "$uuid"
+    hr
+    printf "  ${C_CYAN}1)${C_RESET} 修改监听 TCP 端口（自动校验 CF 合法 HTTPS 端口与防火墙）\n"
+    printf "  ${C_CYAN}2)${C_RESET} 修改 UUID（手动输入或一键随机生成）\n"
+    printf "  ${C_CYAN}3)${C_RESET} 修改传输路径 Path（如 /ws-xxxx）\n"
+    printf "  ${C_CYAN}4)${C_RESET} 切换传输协议（WebSocket ↔ XHTTP）\n"
+    printf "  ${C_CYAN}5)${C_RESET} 重启 Xray 服务并查看最新分享链接 / 导出 Clash\n"
+    printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n"
+    hr
+    local cc
+    read -r -p "请选择 [0-5]: " cc
+    case "$cc" in
+      1)
+        echo ""
+        printf "${C_BOLD}【修改 Cloudflare CDN 监听 TCP 端口】${C_RESET}\n"
+        printf "  ${C_DIM}当前端口: %s | CF 免费版橙云仅支持: 443 / 2053 / 2083 / 2087 / 2096 / 8443${C_RESET}\n" "$port"
+        local new_p=""
+        while true; do
+          read -r -p "请输入新端口（输入 0 取消）: " new_p
+          [[ -z "$new_p" || "$new_p" == "0" ]] && { new_p=""; break; }
+          [[ "$new_p" == "$port" ]] && { warn "新端口与当前端口相同。"; new_p=""; break; }
+          case "$new_p" in
+            443|2053|2083|2087|2096|8443)
+              if check_port_occupancy tcp "$new_p"; then
+                read -r -p "TCP ${new_p} 已被占用，确认仍要切换？[y/N]: " c
+                [[ "${c,,}" == "y" ]] && break
+              else
+                ok "TCP ${new_p} 当前空闲。"
+                break
+              fi
+              ;;
+            *) err "端口 ${new_p} 不在 CF 支持列表中（443 / 2053 / 2083 / 2087 / 2096 / 8443）。" ;;
+          esac
+        done
+        if [[ -n "$new_p" ]]; then
+          local bak="${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+          cp -a "$XRAY_CONF" "$bak"
+          python3 - "$XRAY_CONF" "$new_p" <<'PY'
+import json, sys
+p, np = sys.argv[1], int(sys.argv[2])
+cfg = json.load(open(p, "r", encoding="utf-8"))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") in ("vless-cf-in", "vless-cf-ws-in"):
+        ib["port"] = np
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=2)
+PY
+          open_firewall_ports "${new_p}/tcp"
+          if xray_apply_and_restart "$bak"; then
+            node_set "cf_cdn" "$(python3 - "$dom" "$new_p" "$uuid" "$tr" "$path" "$fp" <<'PY'
+import json, sys
+print(json.dumps({"domain": sys.argv[1], "port": int(sys.argv[2]), "uuid": sys.argv[3], "transport": sys.argv[4], "path": sys.argv[5], "fp": sys.argv[6]}))
+PY
+            )"
+            close_firewall_rule_optional "${port}/tcp"
+            echo ""
+            print_cf_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      2)
+        echo ""
+        printf "${C_BOLD}【修改 Cloudflare CDN UUID】${C_RESET}\n"
+        printf "  ${C_DIM}当前 UUID: %s${C_RESET}\n" "$uuid"
+        local def_u new_u
+        def_u="$("$XRAY_BIN" uuid)"
+        read -r -p "请输入新 UUID [回车使用随机 ${def_u}，输入 0 取消]: " new_u
+        if [[ "$new_u" != "0" ]]; then
+          new_u="${new_u:-$def_u}"
+          local bak="${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+          cp -a "$XRAY_CONF" "$bak"
+          python3 - "$XRAY_CONF" "$new_u" <<'PY'
+import json, sys
+p, nu = sys.argv[1], sys.argv[2]
+cfg = json.load(open(p, "r", encoding="utf-8"))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") in ("vless-cf-in", "vless-cf-ws-in"):
+        ib["settings"]["clients"] = [{"id": nu}]
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=2)
+PY
+          if xray_apply_and_restart "$bak"; then
+            node_set "cf_cdn" "$(python3 - "$dom" "$port" "$new_u" "$tr" "$path" "$fp" <<'PY'
+import json, sys
+print(json.dumps({"domain": sys.argv[1], "port": int(sys.argv[2]), "uuid": sys.argv[3], "transport": sys.argv[4], "path": sys.argv[5], "fp": sys.argv[6]}))
+PY
+            )"
+            echo ""
+            print_cf_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      3)
+        echo ""
+        printf "${C_BOLD}【修改传输路径 Path】${C_RESET}\n"
+        printf "  ${C_DIM}当前路径: %s${C_RESET}\n" "$path"
+        local def_path new_path
+        def_path="/${tr}-$(openssl rand -hex 6)"
+        read -r -p "请输入新路径 [回车使用随机 ${def_path}，输入 0 取消]: " new_path
+        if [[ "$new_path" != "0" ]]; then
+          new_path="${new_path:-$def_path}"
+          [[ "$new_path" != /* ]] && new_path="/${new_path}"
+          local bak="${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+          cp -a "$XRAY_CONF" "$bak"
+          python3 - "$XRAY_CONF" "$new_path" <<'PY'
+import json, sys
+p, np = sys.argv[1], sys.argv[2]
+cfg = json.load(open(p, "r", encoding="utf-8"))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") in ("vless-cf-in", "vless-cf-ws-in"):
+        ss = ib["streamSettings"]
+        if ss.get("network") == "xhttp":
+            ss.setdefault("xhttpSettings", {})["path"] = np
+        else:
+            ss.setdefault("wsSettings", {})["path"] = np
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=2)
+PY
+          if xray_apply_and_restart "$bak"; then
+            node_set "cf_cdn" "$(python3 - "$dom" "$port" "$uuid" "$tr" "$new_path" "$fp" <<'PY'
+import json, sys
+print(json.dumps({"domain": sys.argv[1], "port": int(sys.argv[2]), "uuid": sys.argv[3], "transport": sys.argv[4], "path": sys.argv[5], "fp": sys.argv[6]}))
+PY
+            )"
+            echo ""
+            print_cf_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      4)
+        echo ""
+        printf "${C_BOLD}【切换 Cloudflare CDN 传输协议】${C_RESET}\n"
+        printf "  ${C_DIM}当前协议: %s${C_RESET}\n" "${tr^^}"
+        printf "  ${C_CYAN}1)${C_RESET} WebSocket (WS)  — Clash Verge / v2rayN / Shadowrocket 通用兼容 [推荐]\n"
+        printf "  ${C_CYAN}2)${C_RESET} XHTTP           — Xray 新一代传输（v2rayN/Xray 最新版推荐）\n"
+        printf "  ${C_CYAN}0)${C_RESET} 取消返回\n"
+        local tc new_tr=""
+        read -r -p "请选择 [0-2]: " tc
+        [[ "$tc" == "1" ]] && new_tr="ws"
+        [[ "$tc" == "2" ]] && new_tr="xhttp"
+        if [[ -n "$new_tr" && "$new_tr" != "$tr" ]]; then
+          local bak="${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+          cp -a "$XRAY_CONF" "$bak"
+          python3 - "$XRAY_CONF" "$new_tr" "$path" "$dom" <<'PY'
+import json, sys
+p, ntr, upath, dom = sys.argv[1:5]
+cfg = json.load(open(p, "r", encoding="utf-8"))
+for ib in cfg.get("inbounds", []):
+    if ib.get("tag") in ("vless-cf-in", "vless-cf-ws-in"):
+        ss = ib["streamSettings"]
+        ss["network"] = ntr
+        ss.pop("wsSettings", None)
+        ss.pop("xhttpSettings", None)
+        if ntr == "xhttp":
+            ss.setdefault("tlsSettings", {})["alpn"] = ["h2", "http/1.1"]
+            ss["xhttpSettings"] = {"path": upath, "host": dom, "mode": "auto"}
+        else:
+            ss.setdefault("tlsSettings", {})["alpn"] = ["http/1.1"]
+            ss["wsSettings"] = {"path": upath, "host": dom}
+json.dump(cfg, open(p, "w", encoding="utf-8"), indent=2)
+PY
+          if xray_apply_and_restart "$bak"; then
+            node_set "cf_cdn" "$(python3 - "$dom" "$port" "$uuid" "$new_tr" "$path" "$fp" <<'PY'
+import json, sys
+print(json.dumps({"domain": sys.argv[1], "port": int(sys.argv[2]), "uuid": sys.argv[3], "transport": sys.argv[4], "path": sys.argv[5], "fp": sys.argv[6]}))
+PY
+            )"
+            echo ""
+            print_cf_client_info
+            prompt_optional_clash
+          fi
+        elif [[ "$new_tr" == "$tr" ]]; then
+          warn "当前已是 ${tr^^}，无需切换。"
+        fi
+        pause
+        ;;
+      5)
+        systemctl restart xray.service
+        sleep 1
+        systemctl is-active --quiet xray.service && ok "Xray 服务已重启运行。" || err "Xray 启动异常，请检查日志。"
+        echo ""
+        print_cf_client_info
+        prompt_optional_clash
+        pause
+        ;;
+      0) return 0 ;;
+      *) warn "无效选项。"; sleep 1 ;;
+    esac
+  done
+}
+
+maintain_nodes_menu() {
+  ensure_dependencies
+  while true; do
+    local hy2_tag="${C_DIM}[尚未部署]${C_RESET}"
+    local r_tag="${C_DIM}[尚未部署]${C_RESET}"
+    local cf_tag="${C_DIM}[尚未部署]${C_RESET}"
+
+    if [[ -f "$HY2_CONF" ]]; then
+      local hj hp hh
+      hj="$(hy2_read_live_json)"
+      read -r hp hh < <(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(s.get("port","-"), s.get("hop_range") or "无跳跃")' "$hj")
+      hy2_tag="${C_GREEN}[UDP:${hp} | 跳跃:${hh}]${C_RESET}"
+    fi
+    if xray_read_reality_json >/dev/null 2>&1; then
+      local rj rp rsni
+      rj="$(xray_read_reality_json)"
+      read -r rp rsni < <(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(s.get("port","-"), s.get("sni","-"))' "$rj")
+      r_tag="${C_GREEN}[TCP:${rp} | ${rsni}]${C_RESET}"
+    fi
+    if xray_read_cf_json >/dev/null 2>&1; then
+      local cj cp ctr cdom
+      cj="$(xray_read_cf_json)"
+      read -r cp ctr cdom < <(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(s.get("port","-"), s.get("transport","ws").upper(), s.get("domain","-"))' "$cj")
+      cf_tag="${C_GREEN}[TCP:${cp} | ${ctr} | ${cdom}]${C_RESET}"
+    fi
+
+    clear 2>/dev/null || true
+    title "节点手动维护与参数修改（原地修改，无需推倒重装）"
+    printf "  ${C_DIM}说明：可单独修改已部署节点的端口、端口跳跃、密码、UUID、伪装/ECH、防 QoS 等。\n"
+    printf "       每次修改均带自动配置校验、失败回滚保护、防火墙引导与最新分享链接输出。${C_RESET}\n"
+    hr
+    printf "  ${C_CYAN}1)${C_RESET} 维护 Hysteria 2 节点         %b\n" "$hy2_tag"
+    printf "  ${C_CYAN}2)${C_RESET} 维护 VLESS + Reality 节点    %b\n" "$r_tag"
+    printf "  ${C_CYAN}3)${C_RESET} 维护 VLESS + CF CDN 节点     %b\n" "$cf_tag"
+    printf "  ${C_CYAN}4)${C_RESET} 重新同步并导出 Clash Verge (Mihomo) 订阅配置\n"
+    printf "  ${C_CYAN}0)${C_RESET} 返回主菜单\n"
+    hr
+    local choice
+    read -r -p "请选择 [0-4]: " choice
+    case "$choice" in
+      1) maintain_hysteria2_menu ;;
+      2) maintain_reality_menu ;;
+      3) maintain_cf_menu ;;
+      4) generate_clash_verge_yaml 1 ;;
+      0) return 0 ;;
+      *) warn "无效选项，请输入 0–4。"; sleep 1 ;;
+    esac
+  done
+}
+
 # ------------------------------ Client Info Printers --------------------------
 print_hy2_client_info() {
   local server port hop pw obfs_type obfs sni insecure ech
@@ -2022,7 +3318,7 @@ show_cf_preferred_ip_guide() {
   你家电脑 --(CF优选IP)--> Cloudflare 边缘 --(CF回源)--> 你的 VPS --> 目标网站
   • 落地出口依然是你自己 VPS 的 IP，不会因为用优选 IP 额外触发 Gemini/ChatGPT/YouTube 风控。
   • 实测经验：移动 / 联通宽带套 CF 优选 IP 提速非常明显；中国电信晚高峰对 CF 免费段容易绕欧洲
-    (AMS/FRA)，如果电信实测提速有限，推荐改用方案 2 (VLESS + Reality) + 选项 8 (官方 TCP Brutal v2)！
+    (AMS/FRA)，如果电信实测提速有限，推荐改用方案 2 (VLESS + Reality) + 选项 9 (官方 TCP Brutal v2)！
 
 【第 1 步：在本地电脑下载官方开源测速工具 CloudflareST (cfst)】
   项目地址：https://github.com/XIU2/CloudflareSpeedTest/releases
@@ -2622,16 +3918,17 @@ BANNER
   printf "    ${C_CYAN}${C_BOLD}2)${C_RESET} 部署 ${C_GREEN}VLESS + XTLS-Vision + Reality${C_RESET}（官方 Xray TCP 443，抗家宽 UDP QoS）\n"
   printf "    ${C_CYAN}${C_BOLD}3)${C_RESET} 部署 ${C_GREEN}VLESS + WS/XHTTP + TLS + Cloudflare CDN${C_RESET}（官方 Xray + 优选 IP 提速）\n"
   hr
-  printf "${C_BOLD}  节点配置、加速与运维管理：${C_RESET}\n"
-  printf "    ${C_CYAN}4)${C_RESET} 查看已部署节点信息与 v2rayN 分享链接\n"
-  printf "    ${C_CYAN}5)${C_RESET} ${C_MAGENTA}一键转换为 Clash Verge (Mihomo) 订阅配置文件${C_RESET}\n"
-  printf "    ${C_CYAN}6)${C_RESET} 查看 Cloudflare 国内优选 IP 测速与避坑指南\n"
-  printf "    ${C_CYAN}7)${C_RESET} 端口放行检测与防火墙管理\n"
-  printf "    ${C_CYAN}8)${C_RESET} ${C_YELLOW}官方 TCP Brutal v2 加速管理（加速 TCP 节点 / 一键退回原版 BBR）${C_RESET}\n"
-  printf "    ${C_CYAN}9)${C_RESET} 一键开启 BBR + fq + 16MB TCP/UDP 缓冲区优化\n"
-  printf "   ${C_CYAN}10)${C_RESET} 查看服务实时日志\n"
-  printf "   ${C_CYAN}11)${C_RESET} 升级官方内核与 buds 脚本\n"
-  printf "   ${C_CYAN}12)${C_RESET} 卸载清理\n"
+  printf "${C_BOLD}  节点配置、维护、加速与运维管理：${C_RESET}\n"
+  printf "    ${C_CYAN}${C_BOLD}4)${C_RESET} ${C_GREEN}节点手动维护与参数修改${C_RESET}（重设端口/端口跳跃、密码、UUID、伪装/ECH、防 QoS）\n"
+  printf "    ${C_CYAN}5)${C_RESET} 查看已部署节点信息与 v2rayN 分享链接\n"
+  printf "    ${C_CYAN}6)${C_RESET} ${C_MAGENTA}一键转换为 Clash Verge (Mihomo) 订阅配置文件${C_RESET}\n"
+  printf "    ${C_CYAN}7)${C_RESET} 查看 Cloudflare 国内优选 IP 测速与避坑指南\n"
+  printf "    ${C_CYAN}8)${C_RESET} 端口放行检测与防火墙管理\n"
+  printf "    ${C_CYAN}9)${C_RESET} ${C_YELLOW}官方 TCP Brutal v2 加速管理（加速 TCP 节点 / 一键退回原版 BBR）${C_RESET}\n"
+  printf "   ${C_CYAN}10)${C_RESET} 一键开启 BBR + fq + 16MB TCP/UDP 缓冲区优化\n"
+  printf "   ${C_CYAN}11)${C_RESET} 查看服务实时日志\n"
+  printf "   ${C_CYAN}12)${C_RESET} 升级官方内核与 buds 脚本\n"
+  printf "   ${C_CYAN}13)${C_RESET} 卸载清理\n"
   printf "    ${C_YELLOW}u)${C_RESET} ${C_YELLOW}检测并一键更新 buds 脚本（从 GitHub 自动热重启）${C_RESET}\n"
   printf "    ${C_CYAN}0)${C_RESET} 退出\n"
   hr
@@ -2656,23 +3953,24 @@ main() {
 
   while true; do
     render_dashboard
-    read -r -p "请输入选项 [0-12 / u]: " choice
+    read -r -p "请输入选项 [0-13 / u]: " choice
     case "${choice,,}" in
       1)  deploy_hysteria2 ;;
       2)  deploy_vless_reality ;;
       3)  deploy_vless_cf ;;
-      4)  show_all_nodes ;;
-      5)  generate_clash_verge_yaml 1 ;;
-      6)  show_cf_preferred_ip_guide; pause ;;
-      7)  check_firewall_and_ports_menu ;;
-      8)  ensure_dependencies; manage_tcp_brutal_menu ;;
-      9)  ensure_dependencies; setup_bbr_and_buffers; pause ;;
-      10) view_logs_menu ;;
-      11) ensure_dependencies; upgrade_official_cores ;;
-      12) uninstall_menu ;;
+      4)  maintain_nodes_menu ;;
+      5)  show_all_nodes ;;
+      6)  generate_clash_verge_yaml 1 ;;
+      7)  show_cf_preferred_ip_guide; pause ;;
+      8)  check_firewall_and_ports_menu ;;
+      9)  ensure_dependencies; manage_tcp_brutal_menu ;;
+      10) ensure_dependencies; setup_bbr_and_buffers; pause ;;
+      11) view_logs_menu ;;
+      12) ensure_dependencies; upgrade_official_cores ;;
+      13) uninstall_menu ;;
       u)  update_buds_self 1 ;;
       0)  printf "${C_GREEN}再见！随时输入 buds 即可再次打开管理界面。${C_RESET}\n"; exit 0 ;;
-      *)  warn "无效选项，请输入 0–12 或 u。"; sleep 1 ;;
+      *)  warn "无效选项，请输入 0–13 或 u。"; sleep 1 ;;
     esac
   done
 }
