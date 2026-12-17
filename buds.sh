@@ -12,13 +12,14 @@
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-BUDS_VERSION="1.2.0"
+BUDS_VERSION="1.2.1"
 BUDS_DIR="/etc/buds"
 BUDS_NODES_FILE="${BUDS_DIR}/nodes.json"
 BUDS_BRUTAL_FILE="${BUDS_DIR}/brutal-rules.json"
 BUDS_CLASH_FILE="${BUDS_DIR}/clash-verge.yaml"
 BUDS_BIN="/usr/local/bin/buds"
 BUDS_REPO="Buds-2025/buds"
+BUDS_API_RAW_URL="https://api.github.com/repos/Buds-2025/buds/contents/buds.sh?ref=main"
 BUDS_RAW_URL="https://raw.githubusercontent.com/Buds-2025/buds/main/buds.sh"
 BUDS_REMOTE_VER=""
 BUDS_UPDATE_STATUS="unknown" # latest | available | offline | unknown
@@ -2357,10 +2358,29 @@ sys.exit(0 if parse(sys.argv[1]) > parse(sys.argv[2]) else 1)
 PY
 }
 
+fetch_remote_buds_to() {
+  local out_file="$1" max_t="${2:-15}"
+  # Prefer GitHub Contents API raw (zero CDN cache delay), fallback to raw.githubusercontent.com
+  curl -fsSL --connect-timeout 3 --max-time "$max_t" \
+    -H "Accept: application/vnd.github.raw+json" \
+    "$BUDS_API_RAW_URL" -o "$out_file" 2>/dev/null && return 0
+  curl -fsSL --connect-timeout 3 --max-time "$max_t" \
+    "$BUDS_RAW_URL" -o "$out_file" 2>/dev/null && return 0
+  return 1
+}
+
 check_buds_update() {
-  # Fast non-blocking check (<=3s timeout), never hits GitHub API rate limits
-  local line ver
-  line="$(curl -fsSL --connect-timeout 2 --max-time 3 "${BUDS_RAW_URL}?t=$(date +%s)" 2>/dev/null | grep -m1 '^BUDS_VERSION=' || true)"
+  # Fast non-blocking check (<=3s timeout) with zero-delay API primary + raw fallback
+  local tmp line ver
+  tmp="$(mktemp)"
+  if ! fetch_remote_buds_to "$tmp" 3; then
+    rm -f "$tmp"
+    BUDS_REMOTE_VER=""
+    BUDS_UPDATE_STATUS="offline"
+    return 1
+  fi
+  line="$(grep -m1 '^BUDS_VERSION=' "$tmp" || true)"
+  rm -f "$tmp"
   ver="$(printf '%s' "$line" | sed -E 's/^BUDS_VERSION="?([^"]+)"?/\1/' | tr -d '[:space:]')"
   if [[ -z "$ver" ]]; then
     BUDS_REMOTE_VER=""
@@ -2408,7 +2428,7 @@ update_buds_self() {
   fi
 
   info "正在从 GitHub 下载 buds.sh 并进行 bash -n 语法校验..."
-  if curl -fsSL --connect-timeout 5 --max-time 20 "${BUDS_RAW_URL}?t=$(date +%s)" -o "${BUDS_BIN}.tmp" && bash -n "${BUDS_BIN}.tmp"; then
+  if fetch_remote_buds_to "${BUDS_BIN}.tmp" 20 && bash -n "${BUDS_BIN}.tmp"; then
     mv -f "${BUDS_BIN}.tmp" "$BUDS_BIN"
     chmod 755 "$BUDS_BIN"
     ok "buds 已更新至 v${BUDS_REMOTE_VER}！"
