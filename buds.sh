@@ -12,7 +12,7 @@
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-BUDS_VERSION="1.1.0"
+BUDS_VERSION="1.1.1"
 BUDS_DIR="/etc/buds"
 BUDS_NODES_FILE="${BUDS_DIR}/nodes.json"
 BUDS_BRUTAL_FILE="${BUDS_DIR}/brutal-rules.json"
@@ -1601,6 +1601,41 @@ except Exception:
 PY
 }
 
+brutal_add_rule_runtime() {
+  local prefix="$1" rate="$2"
+  if [[ "$prefix" == "0.0.0.0/0" ]]; then
+    "$BRUTALCTL_BIN" add 0.0.0.0/0 "$rate" noroute || return 1
+    local gw dev
+    gw="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')"
+    dev="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    [[ -z "$dev" ]] && dev="$DEFAULT_IFACE"
+    if [[ -n "$gw" ]]; then
+      ip route replace 0.0.0.0/1 via "$gw" dev "$dev" congctl lock brutal proto 233 || return 1
+      ip route replace 128.0.0.0/1 via "$gw" dev "$dev" congctl lock brutal proto 233 || return 1
+    else
+      ip route replace 0.0.0.0/1 dev "$dev" congctl lock brutal proto 233 || return 1
+      ip route replace 128.0.0.0/1 dev "$dev" congctl lock brutal proto 233 || return 1
+    fi
+  else
+    "$BRUTALCTL_BIN" add "$prefix" "$rate" || return 1
+  fi
+}
+
+brutal_del_rule_runtime() {
+  local prefix="$1"
+  [[ -x "$BRUTALCTL_BIN" ]] && "$BRUTALCTL_BIN" del "$prefix" 2>/dev/null || true
+  if [[ "$prefix" == "0.0.0.0/0" ]]; then
+    ip route del 0.0.0.0/1 proto 233 2>/dev/null || true
+    ip route del 128.0.0.0/1 proto 233 2>/dev/null || true
+  fi
+}
+
+brutal_flush_all_runtime() {
+  [[ -x "$BRUTALCTL_BIN" ]] && "$BRUTALCTL_BIN" flush 2>/dev/null || true
+  ip route flush proto 233 2>/dev/null || true
+  ip -6 route flush proto 233 2>/dev/null || true
+}
+
 apply_saved_brutal_rules() {
   # Used both interactively and by buds-tcp-brutal.service on boot
   modprobe brutal 2>/dev/null || true
@@ -1615,7 +1650,7 @@ apply_saved_brutal_rules() {
   fi
 
   while IFS=$'\t' read -r prefix rate; do
-    [[ -n "$prefix" && -n "$rate" ]] && "$BRUTALCTL_BIN" add "$prefix" "$rate" >/dev/null 2>&1 || true
+    [[ -n "$prefix" && -n "$rate" ]] && brutal_add_rule_runtime "$prefix" "$rate" >/dev/null 2>&1 || true
   done < <(python3 - "$BUDS_BRUTAL_FILE" <<'PY'
 import json, sys
 try:
@@ -1640,7 +1675,7 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=${BUDS_BIN} --apply-brutal-rules
-ExecStop=${BRUTALCTL_BIN} flush
+ExecStop=${BUDS_BIN} --flush-brutal-rules
 
 [Install]
 WantedBy=multi-user.target
@@ -1773,15 +1808,16 @@ manage_tcp_brutal_menu() {
           continue
         fi
 
-        if "$BRUTALCTL_BIN" add "$prefix" "$rate"; then
+        if brutal_add_rule_runtime "$prefix" "$rate"; then
           brutal_save_rule "$prefix" "$rate"
           setup_brutal_persistence_service
           ok "已启用 TCP Brutal 规则: ${prefix} -> ${rate} Mbps（已持久化开机自动生效）"
           echo ""
           "$BRUTALCTL_BIN" list 2>/dev/null || true
+          ip route show proto 233 2>/dev/null || true
           warn "提示：新规则仅对「新建 TCP 连接」生效；请在客户端关闭旧连接或重启一下代理核心后再测速！"
         else
-          err "brutalctl add 执行失败，请检查前缀格式是否正确。"
+          err "brutalctl add 执行失败，请检查前缀格式或默认路由。"
         fi
         pause
         ;;
@@ -1789,6 +1825,9 @@ manage_tcp_brutal_menu() {
         if brutal_is_loaded; then
           echo ""
           "$BRUTALCTL_BIN" list || true
+          echo ""
+          printf "${C_DIM}生效的 proto 233 路由：${C_RESET}\n"
+          ip route show proto 233 2>/dev/null || true
           echo ""
           printf "${C_DIM}已持久化的规则文件 (%s)：${C_RESET}\n" "$BUDS_BRUTAL_FILE"
           cat "$BUDS_BRUTAL_FILE" 2>/dev/null || true
@@ -1808,7 +1847,7 @@ manage_tcp_brutal_menu() {
         read -r -p "请输入要删除的前缀（如 27.17.0.0/16 或 0.0.0.0/0）: " del_p
         del_p="$(printf '%s' "$del_p" | tr -d '[:space:]')"
         if [[ -n "$del_p" ]]; then
-          "$BRUTALCTL_BIN" del "$del_p" 2>/dev/null || true
+          brutal_del_rule_runtime "$del_p"
           brutal_remove_rule "$del_p"
           ok "已删除规则 ${del_p}（新连接将自动回退原版 BBR）。"
         fi
@@ -1817,7 +1856,7 @@ manage_tcp_brutal_menu() {
       4)
         read -r -p "确认清空全部 TCP Brutal 规则并一键退回原版纯 BBR？[y/N]: " c
         if [[ "${c,,}" == "y" ]]; then
-          [[ -x "$BRUTALCTL_BIN" ]] && "$BRUTALCTL_BIN" flush 2>/dev/null || true
+          brutal_flush_all_runtime
           printf '{}' > "$BUDS_BRUTAL_FILE"
           chmod 600 "$BUDS_BRUTAL_FILE"
           systemctl disable --now buds-tcp-brutal.service >/dev/null 2>&1 || true
@@ -1829,7 +1868,7 @@ manage_tcp_brutal_menu() {
       5)
         read -r -p "确认彻底卸载官方 TCP Brutal v2 内核模块与 brutalctl？[y/N]: " c
         if [[ "${c,,}" == "y" ]]; then
-          [[ -x "$BRUTALCTL_BIN" ]] && "$BRUTALCTL_BIN" flush 2>/dev/null || true
+          brutal_flush_all_runtime
           printf '{}' > "$BUDS_BRUTAL_FILE"
           chmod 600 "$BUDS_BRUTAL_FILE"
           systemctl disable --now buds-tcp-brutal.service >/dev/null 2>&1 || true
@@ -2378,7 +2417,7 @@ uninstall_menu() {
     3)
       read -r -p "确认彻底卸载 TCP Brutal v2? [y/N]: " c
       [[ "${c,,}" != "y" ]] && return 0
-      [[ -x "$BRUTALCTL_BIN" ]] && "$BRUTALCTL_BIN" flush 2>/dev/null || true
+      brutal_flush_all_runtime
       printf '{}' > "$BUDS_BRUTAL_FILE"
       systemctl disable --now buds-tcp-brutal.service >/dev/null 2>&1 || true
       rm -f /etc/systemd/system/buds-tcp-brutal.service
@@ -2394,7 +2433,7 @@ uninstall_menu() {
       systemctl disable --now hysteria-server.service xray.service buds-tcp-brutal.service >/dev/null 2>&1 || true
       clear_hy2_porthopping
       if brutal_is_loaded; then
-        "$BRUTALCTL_BIN" flush 2>/dev/null || true
+        brutal_flush_all_runtime
         bash <(curl -fsSL "$TCP_BRUTAL_URL") uninstall >/dev/null 2>&1 || true
       fi
       rm -f /etc/systemd/system/hysteria-server.service /etc/systemd/system/xray.service /etc/systemd/system/buds-tcp-brutal.service \
@@ -2492,9 +2531,12 @@ main() {
   require_root
   detect_system
 
-  # Non-interactive boot hook for buds-tcp-brutal.service
+  # Non-interactive boot/stop hooks for buds-tcp-brutal.service
   if [[ "${1:-}" == "--apply-brutal-rules" ]]; then
     apply_saved_brutal_rules
+    exit 0
+  elif [[ "${1:-}" == "--flush-brutal-rules" ]]; then
+    brutal_flush_all_runtime
     exit 0
   fi
 
