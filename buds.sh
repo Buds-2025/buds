@@ -2,21 +2,25 @@
 # ==============================================================================
 #  buds - Official Multi-Protocol Proxy Deployment & Management Script
 #  Supports: Ubuntu / Debian / CentOS / Rocky / AlmaLinux / Fedora (amd64/arm64)
-#  Protocols (100% Official Upstream Binaries):
-#    1) Hysteria 2 (apernet/hysteria) + Port Hopping + BBR/fq/16MB Buffers
-#    2) Xray-core VLESS + XTLS-Vision + Reality (XTLS/Xray-core)
+#  Protocols & Accelerators (100% Official Upstream):
+#    1) Hysteria 2 (apernet/hysteria) + Pure HTTP/3 / ECH / Obfs + Port Hopping
+#    2) Xray-core VLESS + XTLS-Vision + Reality (XTLS/Xray-core, SHA-256)
 #    3) Xray-core VLESS + WS/XHTTP + TLS + Cloudflare CDN + Preferred IP Guide
+#    4) TCP Brutal v2 (HyNetworks/tcp-brutal) for TCP Nodes + One-Click Revert
 # ==============================================================================
 
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-BUDS_VERSION="1.0.1"
+BUDS_VERSION="1.1.0"
 BUDS_DIR="/etc/buds"
 BUDS_NODES_FILE="${BUDS_DIR}/nodes.json"
+BUDS_BRUTAL_FILE="${BUDS_DIR}/brutal-rules.json"
 BUDS_CLASH_FILE="${BUDS_DIR}/clash-verge.yaml"
 BUDS_BIN="/usr/local/bin/buds"
 BUDS_RAW_URL="https://raw.githubusercontent.com/Buds-2025/buds/main/buds.sh"
+TCP_BRUTAL_URL="https://tcp.hy2.sh/"
+BRUTALCTL_BIN="/usr/local/bin/brutalctl"
 
 XRAY_BIN="/usr/local/bin/xray"
 XRAY_ASSET_DIR="/usr/local/share/xray"
@@ -65,6 +69,11 @@ ARCH_STD=""
 DEFAULT_IFACE="eth0"
 SERVER_IPV4=""
 SERVER_IPV6=""
+HAS_IPV4=0
+HAS_IPV6=0
+IP_STACK_MODE="ipv4"      # ipv4 | ipv6 | dual
+HY2_DIRECT_MODE="4"       # 4 | 6 | 46
+XRAY_DOMAIN_STRATEGY="UseIPv4" # UseIPv4 | UseIPv6 | AsIs
 SSH_PORT="22"
 
 require_root() {
@@ -80,6 +89,10 @@ self_install() {
   if [[ ! -f "$BUDS_NODES_FILE" ]]; then
     printf '{}' > "$BUDS_NODES_FILE"
     chmod 600 "$BUDS_NODES_FILE"
+  fi
+  if [[ ! -f "$BUDS_BRUTAL_FILE" ]]; then
+    printf '{}' > "$BUDS_BRUTAL_FILE"
+    chmod 600 "$BUDS_BRUTAL_FILE"
   fi
   local src
   src="$(readlink -f "$0" 2>/dev/null || echo "$0")"
@@ -118,6 +131,7 @@ detect_system() {
   esac
 
   DEFAULT_IFACE="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
+  [[ -z "$DEFAULT_IFACE" ]] && DEFAULT_IFACE="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
   [[ -z "$DEFAULT_IFACE" ]] && DEFAULT_IFACE="$(ip -o link show up 2>/dev/null | awk -F': ' '$2!="lo"{print $2; exit}')"
   [[ -z "$DEFAULT_IFACE" ]] && DEFAULT_IFACE="eth0"
 
@@ -128,18 +142,88 @@ detect_system() {
   [[ -z "$SSH_PORT" ]] && SSH_PORT="22"
 }
 
-detect_public_ips() {
-  if [[ -z "$SERVER_IPV4" ]]; then
-    SERVER_IPV4="$(curl -4 -fsSL --max-time 4 https://api.ipify.org 2>/dev/null || curl -4 -fsSL --max-time 4 https://ifconfig.me 2>/dev/null || curl -4 -fsSL --max-time 4 https://icanhazip.com 2>/dev/null || true)"
-    SERVER_IPV4="$(printf '%s' "$SERVER_IPV4" | tr -d '[:space:]')"
-    if [[ -z "$SERVER_IPV4" ]]; then
-      SERVER_IPV4="$(ip -4 addr show dev "$DEFAULT_IFACE" scope global 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}')"
+probe_ip_stack() {
+  local verbose="${1:-0}"
+  [[ "$verbose" == "1" ]] && info "正在实时探测本机公网 IPv4 / IPv6 连通性..."
+
+  # Active outbound IPv4 probe
+  SERVER_IPV4="$(curl -4 -fsSL --connect-timeout 3 --max-time 4 https://api.ipify.org 2>/dev/null \
+    || curl -4 -fsSL --connect-timeout 3 --max-time 4 https://ipv4.icanhazip.com 2>/dev/null \
+    || curl -4 -fsSL --connect-timeout 3 --max-time 4 https://ifconfig.me 2>/dev/null || true)"
+  SERVER_IPV4="$(printf '%s' "$SERVER_IPV4" | tr -d '[:space:]')"
+  if [[ "$SERVER_IPV4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    HAS_IPV4=1
+  else
+    # Fallback to global interface IPv4 if external probe blocked
+    local iface_v4
+    iface_v4="$(ip -4 addr show dev "$DEFAULT_IFACE" scope global 2>/dev/null | awk '/inet /{split($2,a,"/"); print a[1]; exit}')"
+    if [[ -n "$iface_v4" ]]; then
+      SERVER_IPV4="$iface_v4"
+      HAS_IPV4=1
+    else
+      SERVER_IPV4=""
+      HAS_IPV4=0
     fi
   fi
-  if [[ -z "$SERVER_IPV6" ]]; then
-    local v6
-    v6="$(ip -6 addr show dev "$DEFAULT_IFACE" scope global 2>/dev/null | awk '/inet6 /{split($2,a,"/"); print a[1]; exit}')"
-    [[ -n "$v6" ]] && SERVER_IPV6="$v6"
+
+  # Active outbound IPv6 probe (must actually reach public IPv6 internet, not just fe80::)
+  SERVER_IPV6="$(curl -6 -fsSL --connect-timeout 3 --max-time 4 https://api6.ipify.org 2>/dev/null \
+    || curl -6 -fsSL --connect-timeout 3 --max-time 4 https://ipv6.icanhazip.com 2>/dev/null || true)"
+  SERVER_IPV6="$(printf '%s' "$SERVER_IPV6" | tr -d '[:space:]')"
+  if [[ -n "$SERVER_IPV6" && "$SERVER_IPV6" == *:* ]]; then
+    HAS_IPV6=1
+  else
+    SERVER_IPV6=""
+    HAS_IPV6=0
+  fi
+
+  if (( HAS_IPV4 == 1 && HAS_IPV6 == 1 )); then
+    IP_STACK_MODE="dual"
+    HY2_DIRECT_MODE="46"
+    XRAY_DOMAIN_STRATEGY="AsIs"
+  elif (( HAS_IPV4 == 1 && HAS_IPV6 == 0 )); then
+    IP_STACK_MODE="ipv4"
+    HY2_DIRECT_MODE="4"
+    XRAY_DOMAIN_STRATEGY="UseIPv4"
+  elif (( HAS_IPV4 == 0 && HAS_IPV6 == 1 )); then
+    IP_STACK_MODE="ipv6"
+    HY2_DIRECT_MODE="6"
+    XRAY_DOMAIN_STRATEGY="UseIPv6"
+  else
+    IP_STACK_MODE="ipv4"
+    HY2_DIRECT_MODE="4"
+    XRAY_DOMAIN_STRATEGY="UseIPv4"
+  fi
+
+  if [[ "$verbose" == "1" ]]; then
+    print_ip_stack_report
+  fi
+}
+
+print_ip_stack_report() {
+  local label
+  case "$IP_STACK_MODE" in
+    dual) label="IPv4 + IPv6 双栈" ;;
+    ipv4) label="仅 IPv4（无公网 IPv6）" ;;
+    ipv6) label="仅 IPv6（无公网 IPv4）" ;;
+    *)    label="未知（默认按 IPv4 处理）" ;;
+  esac
+  printf "  ${C_BOLD}[网络栈探测结果]${C_RESET}\n"
+  printf "    • IPv4 公网出站 : %b\n" "$( (( HAS_IPV4 == 1 )) && printf "${C_GREEN}支持 (%s)${C_RESET}" "$SERVER_IPV4" || printf "${C_YELLOW}不支持${C_RESET}" )"
+  printf "    • IPv6 公网出站 : %b\n" "$( (( HAS_IPV6 == 1 )) && printf "${C_GREEN}支持 (%s)${C_RESET}" "$SERVER_IPV6" || printf "${C_YELLOW}不支持${C_RESET}" )"
+  printf "    • 判定模式      : ${C_CYAN}%s${C_RESET} -> 自动适配出站策略 (HY2 mode=${HY2_DIRECT_MODE} / Xray ${XRAY_DOMAIN_STRATEGY})\n" "$label"
+  if (( HAS_IPV6 == 0 )); then
+    printf "    ${C_DIM}  (已自动屏蔽无效 IPv6 出站拨号，避免日志刷屏 network is unreachable 与连接拖慢)${C_RESET}\n"
+  fi
+}
+
+server_primary_ip() {
+  if [[ -n "$SERVER_IPV4" ]]; then
+    echo "$SERVER_IPV4"
+  elif [[ -n "$SERVER_IPV6" ]]; then
+    echo "$SERVER_IPV6"
+  else
+    echo ""
   fi
 }
 
@@ -179,7 +263,6 @@ ensure_dependencies() {
 
 # ------------------------------ JSON State Store ------------------------------
 node_set() {
-  # Usage: node_set <key> <json_string>
   local key="$1" json_val="$2"
   python3 - "$BUDS_NODES_FILE" "$key" "$json_val" <<'PY'
 import json, os, sys
@@ -243,7 +326,6 @@ urlencode() {
 }
 
 gen_rand_pass() {
-  # 32-char alphanumeric safe password (no URL/YAML edge cases)
   openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 28
 }
 
@@ -254,6 +336,7 @@ setup_bbr_and_buffers() {
 
   cat > /etc/sysctl.d/99-buds-network.conf <<'EOF'
 # Managed by buds - High-BDP TCP/UDP tuning for BBR + Xray + Hysteria 2
+# Note: Always keep system default congestion control as bbr (never brutal)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
@@ -283,7 +366,6 @@ validate_port() {
 }
 
 check_port_occupancy() {
-  # Usage: check_port_occupancy <tcp|udp> <port>
   local proto="$1" port="$2" out
   if [[ "$proto" == "tcp" ]]; then
     out="$(ss -tlnp 2>/dev/null | awk -v p=":${port}" '$4 ~ (p"$") {print $0}')"
@@ -309,7 +391,6 @@ detect_firewall_backend() {
 }
 
 check_port_firewall() {
-  # Usage: check_port_firewall <tcp|udp> <port_or_range e.g. 443 or 24300:24400>
   local proto="$1" prange="$2" fw
   fw="$(detect_firewall_backend)"
   if [[ "$fw" == "none" ]]; then
@@ -335,8 +416,16 @@ check_port_firewall() {
   fi
 }
 
+guard_nftables_conflict_with_fw() {
+  # Avoid default nftables.service (/etc/nftables.conf with flush ruleset) wiping UFW/firewalld on reboot
+  if systemctl is-enabled --quiet nftables.service 2>/dev/null && grep -q "flush ruleset" /etc/nftables.conf 2>/dev/null; then
+    warn "检测到 nftables.service 开机自启且 /etc/nftables.conf 含 flush ruleset，已自动停用以防重启清空系统防火墙（buds 端口跳跃由独立服务维护）。"
+    systemctl disable --now nftables.service >/dev/null 2>&1 || true
+    [[ -f "${BUDS_DIR}/hy2-porthopping.nft" ]] && nft -f "${BUDS_DIR}/hy2-porthopping.nft" 2>/dev/null || true
+  fi
+}
+
 open_firewall_ports() {
-  # Args: list of "<port_or_range>/<proto>" e.g. "443/tcp" "24300:24400/udp"
   local rules=("$@")
   local fw
   fw="$(detect_firewall_backend)"
@@ -362,6 +451,7 @@ open_firewall_ports() {
       for r in "${rules[@]}"; do
         ufw allow "$r" >/dev/null 2>&1 && ok "UFW 已放行: $r"
       done
+      guard_nftables_conflict_with_fw
     fi
   elif [[ "$fw" == "firewalld" ]]; then
     printf "检测到系统正在运行 ${C_BOLD}firewalld${C_RESET}。是否自动放行上述端口（并保留 SSH %s/tcp）？\n" "$SSH_PORT"
@@ -376,6 +466,7 @@ open_firewall_ports() {
         firewall-cmd --permanent --add-port="$fspec" >/dev/null 2>&1 && ok "firewalld 已放行: $fspec"
       done
       firewall-cmd --reload >/dev/null 2>&1 || true
+      guard_nftables_conflict_with_fw
     fi
   else
     printf "当前系统未启用 UFW / firewalld（默认全放行）。是否顺手开启防火墙并仅放行 SSH(%s) + 代理端口？\n" "$SSH_PORT"
@@ -387,12 +478,11 @@ open_firewall_ports() {
       enable_system_firewall "${rules[@]}"
     fi
   fi
-  warn "提示：如果你用的是阿里云/腾讯云/AWS/Oracle/GCP 等带「云端安全组」的 VPS，请务必也在云厂商网页后台放行对应端口！"
+  warn "提示：若使用阿里云/腾讯云/AWS/Oracle/GCP 等带「云端安全组」的 VPS，请务必也在云厂商后台放行对应端口！"
 }
 
 enable_system_firewall() {
   local extra_rules=("$@")
-  # Also collect all ports from existing buds nodes so we never cut off already deployed nodes
   local existing_rules=()
   if [[ -f "$BUDS_NODES_FILE" ]]; then
     while IFS= read -r line; do
@@ -427,6 +517,7 @@ PY
       info "正在安装 UFW..."
       DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq ufw >/dev/null
     fi
+    guard_nftables_conflict_with_fw
     ufw default deny incoming >/dev/null 2>&1
     ufw default allow outgoing >/dev/null 2>&1
     for r in "${all_rules[@]}"; do
@@ -440,6 +531,7 @@ PY
       "$PKG_MGR" install -y -q firewalld >/dev/null 2>&1 || true
     fi
     if command -v firewall-cmd >/dev/null 2>&1; then
+      guard_nftables_conflict_with_fw
       systemctl enable --now firewalld >/dev/null 2>&1
       for r in "${all_rules[@]}"; do
         firewall-cmd --permanent --add-port="${r/:/-}" >/dev/null 2>&1 || true
@@ -489,7 +581,7 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable --now buds-hy2-porthopping.service >/dev/null 2>&1
-    ok "UDP 端口跳跃已通过 nftables 生效并持久化: ${DEFAULT_IFACE} UDP ${start_p}-${end_p} -> :${dst_p}"
+    ok "UDP 端口跳跃已通过独立 nftables 表生效并持久化: ${DEFAULT_IFACE} UDP ${start_p}-${end_p} -> :${dst_p}"
   elif command -v iptables >/dev/null 2>&1; then
     iptables -t nat -A PREROUTING -i "$DEFAULT_IFACE" -p udp --dport "${start_p}:${end_p}" -j REDIRECT --to-ports "$dst_p"
     cat > "$svc_file" <<EOF
@@ -563,6 +655,10 @@ Environment=HYSTERIA_LOG_LEVEL=info
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=/var/lib/hysteria
+ReadOnlyPaths=${HY2_CONF_DIR}
 ExecStart=${HY2_BIN} server --config ${HY2_CONF}
 Restart=on-failure
 RestartSec=5s
@@ -659,8 +755,6 @@ EOF
 }
 
 ensure_xray_base_config() {
-  local ds="UseIPv4"
-  [[ -n "$SERVER_IPV6" ]] && ds="AsIs"
   if [[ ! -f "$XRAY_CONF" ]]; then
     cat > "$XRAY_CONF" <<EOF
 {
@@ -674,7 +768,7 @@ ensure_xray_base_config() {
       "protocol": "freedom",
       "streamSettings": {
         "sockopt": {
-          "domainStrategy": "${ds}"
+          "domainStrategy": "${XRAY_DOMAIN_STRATEGY}"
         }
       }
     },
@@ -699,21 +793,39 @@ ensure_xray_base_config() {
 EOF
     chown xray:xray "$XRAY_CONF"
     chmod 600 "$XRAY_CONF"
+  else
+    # Keep direct outbound domainStrategy aligned with current probed IP stack
+    python3 - "$XRAY_CONF" "$XRAY_DOMAIN_STRATEGY" <<'PY'
+import json, sys
+path, ds = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+for ob in cfg.get("outbounds", []):
+    if ob.get("tag") == "direct":
+        ob.pop("settings", None)
+        ob.setdefault("streamSettings", {}).setdefault("sockopt", {})["domainStrategy"] = ds
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+PY
+    chown xray:xray "$XRAY_CONF"
+    chmod 600 "$XRAY_CONF"
   fi
 }
 
 # ------------------------------ Module 1: Hysteria 2 --------------------------
 deploy_hysteria2() {
-  title "部署方案 1：官方原版 Hysteria 2（自动开启 BBR + fq + 16MB 缓冲）"
+  title "部署方案 1：官方原版 Hysteria 2（自动网络栈探测 + BBR/fq/16MB 缓冲）"
   ensure_dependencies
+  probe_ip_stack 1
+  echo ""
   setup_bbr_and_buffers
   install_official_hysteria_bin || { pause; return 1; }
 
   # 1. Main UDP port
   echo ""
-  printf "${C_BOLD}【步骤 1/5】设置 Hysteria 2 主监听 UDP 端口${C_RESET}\n"
+  printf "${C_BOLD}【步骤 1/6】设置 Hysteria 2 主监听 UDP 端口${C_RESET}\n"
   printf "  ${C_DIM}说明：可输入 1–65535 之间任意未占用的 UDP 端口。\n"
-  printf "       • 推荐 443（可与 Xray Reality 的 TCP 443 共存，互不冲突）或高位端口（如 24300）。\n"
+  printf "       • 推荐 443（标准 HTTP/3 端口，且可与 Xray Reality 的 TCP 443 共存不冲突）或高位端口（如 24300）。\n"
   printf "       • 避开 1–1023 中除 443 外的常见系统端口。${C_RESET}\n"
   local port
   while true; do
@@ -734,11 +846,11 @@ deploy_hysteria2() {
 
   # 2. Port hopping
   echo ""
-  printf "${C_BOLD}【步骤 2/5】是否启用 UDP 端口跳跃（Port Hopping）${C_RESET}\n"
-  printf "  ${C_DIM}说明：端口跳跃可定期变换 UDP 目标端口，有效缓解运营商对单一 UDP 端口（如 UDP 443）的 QoS 限速。\n"
+  printf "${C_BOLD}【步骤 2/6】是否启用 UDP 端口跳跃（Port Hopping）${C_RESET}\n"
+  printf "  ${C_DIM}说明：端口跳跃可定期变换 UDP 目标端口，缓解运营商对单一 UDP 端口（如 UDP 443）的 QoS 限速。\n"
   printf "       • 合法范围最大到 65535，推荐在 20000–60000 内选小段（如 24300-24400）或大段（如 20000-50000）。\n"
   printf "       • 注意不要覆盖其他已监听的 UDP 服务端口。${C_RESET}\n"
-  printf "  ${C_CYAN}1)${C_RESET} 启用端口跳跃（推荐）\n"
+  printf "  ${C_CYAN}1)${C_RESET} 启用端口跳跃 [推荐]\n"
   printf "  ${C_CYAN}2)${C_RESET} 不启用（仅单端口 %s）\n" "$port"
   local hop_choice hop_range="" hop_start="" hop_end=""
   read -r -p "请选择 [默认 1]: " hop_choice
@@ -761,10 +873,12 @@ deploy_hysteria2() {
 
   # 3. Domain & TLS
   echo ""
-  printf "${C_BOLD}【步骤 3/5】配置域名与 TLS 证书${C_RESET}\n"
+  printf "${C_BOLD}【步骤 3/6】配置域名与 TLS 证书${C_RESET}\n"
   printf "  ${C_CYAN}1)${C_RESET} 使用自己的域名 + ACME 自动申请 Let's Encrypt 正规证书 [推荐]\n"
-  printf "  ${C_CYAN}2)${C_RESET} 无域名，自动生成 10 年自签证书（客户端需开启跳过证书验证）\n"
+  printf "  ${C_CYAN}2)${C_RESET} 无域名，自动生成 10 年 ECDSA 自签证书（客户端需开启跳过证书验证）\n"
   local tls_choice tls_mode="acme" domain="" email="" sni=""
+  local primary_ip
+  primary_ip="$(server_primary_ip)"
   read -r -p "请选择 [默认 1]: " tls_choice
   tls_choice="${tls_choice:-1}"
 
@@ -773,9 +887,13 @@ deploy_hysteria2() {
     echo ""
     printf "  ${C_YELLOW}▶ Cloudflare / DNS 解析引导：${C_RESET}\n"
     printf "    1. 登录你的 DNS 服务商（如 Cloudflare 控制台 -> DNS -> 记录）；\n"
-    printf "    2. 添加一条 ${C_BOLD}A 记录${C_RESET}，将域名指向本机公网 IP：${C_GREEN}${SERVER_IPV4}${C_RESET}；\n"
-    printf "    3. ${C_RED}${C_BOLD}务必关闭 Cloudflare 橙色小云朵（选“仅 DNS / 灰云”）${C_RESET}，因为 Hysteria 2 走直连 UDP！\n"
-    printf "    4. 确保本机 TCP 80 端口未被占用（ACME HTTP-01 验证需要临时使用 TCP 80）。\n\n"
+    if (( HAS_IPV4 == 1 )); then
+      printf "    2. 添加一条 ${C_BOLD}A 记录${C_RESET}，指向本机 IPv4：${C_GREEN}${SERVER_IPV4}${C_RESET}；\n"
+    else
+      printf "    2. 添加一条 ${C_BOLD}AAAA 记录${C_RESET}，指向本机 IPv6：${C_GREEN}${SERVER_IPV6}${C_RESET}；\n"
+    fi
+    printf "    3. ${C_RED}${C_BOLD}务必关闭 Cloudflare 橙色小云朵（选“仅 DNS / 灰云”）${C_RESET}，Hysteria 2 不支持套 CDN！\n"
+    printf "    4. 确保本机 TCP 80 端口未被占用（ACME HTTP-01 验证需临时使用 TCP 80）。\n\n"
     while true; do
       read -r -p "请输入已解析到本机的域名（如 hy2.example.com）: " domain
       domain="$(printf '%s' "$domain" | tr -d '[:space:]')"
@@ -785,13 +903,14 @@ deploy_hysteria2() {
     local resolved
     resolved="$(python3 -c 'import socket,sys
 try:
-  print(socket.gethostbyname(sys.argv[1]))
+  addrs = {r[4][0] for r in socket.getaddrinfo(sys.argv[1], None)}
+  print(",".join(sorted(addrs)))
 except Exception:
   pass' "$domain")"
-    if [[ "$resolved" == "$SERVER_IPV4" ]]; then
-      ok "域名 ${domain} 已正确解析到本机 IP (${SERVER_IPV4})！"
+    if [[ -n "$primary_ip" && ",${resolved}," == *",${primary_ip},"* ]]; then
+      ok "域名 ${domain} 已正确解析到本机 IP (${primary_ip})！"
     else
-      warn "当前探测 ${domain} -> ${resolved:-未解析}（本机 IP 为 ${SERVER_IPV4}）。请确认已关掉 CF 小云朵或等待 DNS 生效。"
+      warn "当前探测 ${domain} -> ${resolved:-未解析}（本机 IP 为 ${primary_ip:-未知}）。请确认已关掉 CF 小云朵或等待 DNS 生效。"
       read -r -p "仍要继续申请 ACME 证书吗？[Y/n]: " cont
       [[ "${cont,,}" == "n" ]] && return 0
     fi
@@ -805,7 +924,7 @@ except Exception:
     tls_mode="selfsigned"
     read -r -p "请输入自签证书伪装 SNI [默认 www.bing.com]: " sni
     sni="${sni:-www.bing.com}"
-    domain="${SERVER_IPV4}"
+    domain="${primary_ip}"
     openssl ecparam -name prime256v1 -genkey -noout -out "${HY2_CONF_DIR}/server.key"
     openssl req -new -x509 -sha256 -days 3650 \
       -key "${HY2_CONF_DIR}/server.key" \
@@ -815,35 +934,92 @@ except Exception:
     chown hysteria:hysteria "${HY2_CONF_DIR}/server.key" "${HY2_CONF_DIR}/server.crt"
     chmod 600 "${HY2_CONF_DIR}/server.key"
     chmod 644 "${HY2_CONF_DIR}/server.crt"
-    ok "已生成 10 年期自签证书 (${HY2_CONF_DIR}/server.crt)。"
+    ok "已生成 10 年期 ECDSA 自签证书 (${HY2_CONF_DIR}/server.crt，兼容 Chrome 指纹模仿)。"
   fi
 
-  # 4. Password & Obfs
+  # 4. Auth password, 3-way Obfs / Pure HTTP/3 + optional ECH
   echo ""
-  printf "${C_BOLD}【步骤 4/5】设置认证密码与 Salamander 混淆${C_RESET}\n"
-  local default_pw pw obfs_choice obfs_pw="" masq_url
+  printf "${C_BOLD}【步骤 4/6】设置认证密码与协议伪装 / 混淆模式（3 选 1）${C_RESET}\n"
+  local default_pw pw obfs_choice obfs_type="none" obfs_pw="" ech_enabled="false" ech_public_name="" ech_config_list=""
   default_pw="$(gen_rand_pass)"
   read -r -p "请输入连接认证密码 [直接回车使用随机密码]: " pw
   pw="${pw:-$default_pw}"
 
-  printf "  是否启用 ${C_BOLD}Salamander${C_RESET} UDP 混淆（防止被直接识别为 QUIC/Hysteria 特征）？\n"
-  printf "  ${C_CYAN}1)${C_RESET} 启用 Salamander 混淆 [推荐]\n"
-  printf "  ${C_CYAN}2)${C_RESET} 不启用混淆\n"
+  echo ""
+  printf "  ${C_DIM}官方说明：开启混淆会失去 HTTP/3 伪装能力，变成全随机 UDP 包，反而可能被部分家宽反 PCDN 策略误杀。\n"
+  printf "  不开启混淆时，配合官方最新客户端 Chrome QUIC 指纹模仿，流量特征与浏览器访问 HTTP/3 网站一致。${C_RESET}\n"
+  printf "  ${C_CYAN}1)${C_RESET} ${C_GREEN}纯 HTTP/3 伪装（无混淆，配合官方 Chrome QUIC 指纹模仿 + 可选 ECH 加密 SNI）[默认推荐]${C_RESET}\n"
+  printf "  ${C_CYAN}2)${C_RESET} Salamander 混淆（全随机字节，仅适合明确只封 QUIC/HTTP3 但放行普通 UDP 的网络）\n"
+  printf "  ${C_CYAN}3)${C_RESET} Gecko 混淆（实验性，在 Salamander 基础上增加握手随机分片，仅官方原版客户端支持）\n"
   read -r -p "请选择 [默认 1]: " obfs_choice
   obfs_choice="${obfs_choice:-1}"
-  if [[ "$obfs_choice" == "1" ]]; then
-    local def_obfs
-    def_obfs="$(gen_rand_pass)"
-    read -r -p "请输入 Salamander 混淆密码 [直接回车使用随机密码]: " obfs_pw
-    obfs_pw="${obfs_pw:-$def_obfs}"
-  fi
 
-  read -r -p "请输入伪装反代目标网站 [默认 https://www.microsoft.com/]: " masq_url
+  case "$obfs_choice" in
+    2)
+      obfs_type="salamander"
+      local def_obfs
+      def_obfs="$(gen_rand_pass)"
+      read -r -p "请输入 Salamander 混淆密码 [直接回车使用随机密码]: " obfs_pw
+      obfs_pw="${obfs_pw:-$def_obfs}"
+      ;;
+    3)
+      obfs_type="gecko"
+      local def_obfs
+      def_obfs="$(gen_rand_pass)"
+      read -r -p "请输入 Gecko 混淆密码 [直接回车使用随机密码]: " obfs_pw
+      obfs_pw="${obfs_pw:-$def_obfs}"
+      ;;
+    *)
+      obfs_type="none"
+      ok "已选择纯 HTTP/3 伪装模式（保留标准 HTTP/3 伪装与 Chrome 指纹模仿）。"
+      echo ""
+      printf "  是否同时开启 ${C_BOLD}ECH（Encrypted Client Hello 加密 SNI）${C_RESET}？\n"
+      printf "  ${C_DIM}说明：ECH 向后兼容——开启后老客户端仍可正常连接，支持 ECH 的新客户端可将真实域名隐藏在加密负载中。${C_RESET}\n"
+      read -r -p "是否开启 ECH？[y/N]: " ech_ans
+      if [[ "${ech_ans,,}" == "y" ]]; then
+        read -r -p "请输入 ECH 明文外层伪装域名（public-name）[默认 cloudflare-ech.com]: " ech_public_name
+        ech_public_name="${ech_public_name:-cloudflare-ech.com}"
+        if "$HY2_BIN" ech --public-name "$ech_public_name" -o "${HY2_CONF_DIR}/ech.pem" --overwrite >/dev/null 2>&1; then
+          chown hysteria:hysteria "${HY2_CONF_DIR}/ech.pem"
+          chmod 600 "${HY2_CONF_DIR}/ech.pem"
+          ech_config_list="$(python3 - "${HY2_CONF_DIR}/ech.pem" <<'PY'
+import re, sys
+txt = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r"-----BEGIN ECH CONFIGS-----\s*(.*?)\s*-----END ECH CONFIGS-----", txt, re.S)
+if m:
+    print("".join(m.group(1).split()))
+PY
+          )"
+          if [[ -n "$ech_config_list" ]]; then
+            ech_enabled="true"
+            ok "ECH 密钥已生成 (${HY2_CONF_DIR}/ech.pem)，外层伪装域名: ${ech_public_name}"
+          else
+            warn "未能从 ech.pem 解析出 ECH CONFIGS，已跳过 ECH。"
+          fi
+        else
+          warn "当前 Hysteria 版本执行 ech 子命令失败，已跳过 ECH。"
+        fi
+      fi
+      ;;
+  esac
+
+  # 5. Congestion & Masquerade
+  echo ""
+  printf "${C_BOLD}【步骤 5/6】服务端拥塞保护与伪装网站设置${C_RESET}\n"
+  printf "  ${C_CYAN}1)${C_RESET} 服务端温和模式（ignoreClientBandwidth: true + BBR，防客户端误填高 Brutal 触发家宽 QoS）[推荐]\n"
+  printf "  ${C_CYAN}2)${C_RESET} 允许客户端自由协商 Brutal / BBR（客户端留空带宽则自动走 BBR）\n"
+  local bw_choice ignore_cbw="true"
+  read -r -p "请选择 [默认 1]: " bw_choice
+  bw_choice="${bw_choice:-1}"
+  [[ "$bw_choice" == "2" ]] && ignore_cbw="false"
+
+  local masq_url
+  read -r -p "请输入 HTTP/3 伪装反代目标网站 [默认 https://www.microsoft.com/]: " masq_url
   masq_url="${masq_url:-https://www.microsoft.com/}"
 
-  # 5. Write config & start
+  # 6. Write config & start
   echo ""
-  printf "${C_BOLD}【步骤 5/5】写入配置并启动 Hysteria 2${C_RESET}\n"
+  printf "${C_BOLD}【步骤 6/6】写入配置并启动 Hysteria 2${C_RESET}\n"
   {
     echo "listen: \":${port}\""
     echo ""
@@ -858,17 +1034,39 @@ except Exception:
       echo "  cert: ${HY2_CONF_DIR}/server.crt"
       echo "  key: ${HY2_CONF_DIR}/server.key"
     fi
+    if [[ "$ech_enabled" == "true" ]]; then
+      echo ""
+      echo "ech:"
+      echo "  keyPath: ${HY2_CONF_DIR}/ech.pem"
+    fi
     echo ""
     echo "auth:"
     echo "  type: password"
     echo "  password: \"${pw}\""
-    if [[ -n "$obfs_pw" ]]; then
+    if [[ "$obfs_type" == "salamander" ]]; then
       echo ""
       echo "obfs:"
       echo "  type: salamander"
       echo "  salamander:"
       echo "    password: \"${obfs_pw}\""
+    elif [[ "$obfs_type" == "gecko" ]]; then
+      echo ""
+      echo "obfs:"
+      echo "  type: gecko"
+      echo "  gecko:"
+      echo "    password: \"${obfs_pw}\""
     fi
+    echo ""
+    echo "ignoreClientBandwidth: ${ignore_cbw}"
+    echo "congestion:"
+    echo "  type: bbr"
+    echo "  bbrProfile: standard"
+    echo ""
+    echo "outbounds:"
+    echo "  - name: direct"
+    echo "    type: direct"
+    echo "    direct:"
+    echo "      mode: ${HY2_DIRECT_MODE}"
     echo ""
     echo "masquerade:"
     echo "  type: proxy"
@@ -880,7 +1078,6 @@ except Exception:
   chown hysteria:hysteria "$HY2_CONF"
   chmod 600 "$HY2_CONF"
 
-  # Firewall rules before ACME so TCP 80 is reachable if firewall is active
   local fw_rules=("${port}/udp")
   [[ "$tls_mode" == "acme" ]] && fw_rules+=("80/tcp")
   [[ -n "$hop_range" ]] && fw_rules+=("${hop_start}:${hop_end}/udp")
@@ -897,7 +1094,7 @@ except Exception:
   sleep 2
 
   if systemctl is-active --quiet hysteria-server.service; then
-    ok "Hysteria 2 服务已启动运行！"
+    ok "Hysteria 2 服务已启动运行！（出站模式: mode=${HY2_DIRECT_MODE}，伪装/混淆: ${obfs_type}）"
   else
     err "Hysteria 2 启动异常，最近日志如下："
     journalctl -u hysteria-server.service -n 20 --no-pager
@@ -909,17 +1106,19 @@ except Exception:
   [[ "$tls_mode" == "selfsigned" ]] && insecure="true"
 
   local json_payload
-  json_payload="$(python3 - "$domain" "$port" "$hop_range" "$pw" "$obfs_pw" "$sni" "$tls_mode" "$insecure" <<'PY'
+  json_payload="$(python3 - "$domain" "$port" "$hop_range" "$pw" "$obfs_type" "$obfs_pw" "$sni" "$tls_mode" "$insecure" "$ech_config_list" <<'PY'
 import json, sys
 print(json.dumps({
   "server": sys.argv[1],
   "port": int(sys.argv[2]),
   "hop_range": sys.argv[3],
   "password": sys.argv[4],
-  "obfs_password": sys.argv[5],
-  "sni": sys.argv[6],
-  "tls_mode": sys.argv[7],
-  "insecure": (sys.argv[8] == "true")
+  "obfs_type": sys.argv[5],
+  "obfs_password": sys.argv[6],
+  "sni": sys.argv[7],
+  "tls_mode": sys.argv[8],
+  "insecure": (sys.argv[9] == "true"),
+  "ech": sys.argv[10]
 }))
 PY
   )"
@@ -943,6 +1142,8 @@ probe_reality_target() {
 deploy_vless_reality() {
   title "部署方案 2：官方 Xray-core VLESS + XTLS-Vision + Reality（TCP 抗 UDP QoS）"
   ensure_dependencies
+  probe_ip_stack 1
+  echo ""
   setup_bbr_and_buffers
   install_official_xray_bin 0 || { pause; return 1; }
   ensure_xray_base_config
@@ -952,7 +1153,7 @@ deploy_vless_reality() {
   printf "${C_BOLD}【步骤 1/4】设置 VLESS + Reality 监听 TCP 端口${C_RESET}\n"
   printf "  ${C_DIM}说明：可输入 1–65535 之间任意未占用的 TCP 端口。\n"
   printf "       • 强烈推荐 443（伪装成标准 HTTPS 流量最隐蔽，且与 Hysteria 2 的 UDP 443 零冲突）。\n"
-  printf "       • 如果本机 443 已被 Nginx/Caddy 建站占用，可改用 8443、2053、2083、4433 等高位端口。${C_RESET}\n"
+  printf "       • 若 TCP 443 已被 Nginx/Caddy 占用，可改用 8443、2053、2083、4433 等高位端口。${C_RESET}\n"
   local port
   while true; do
     read -r -p "请输入 TCP 端口 [默认 443]: " port
@@ -1034,16 +1235,21 @@ deploy_vless_reality() {
   printf "${C_BOLD}【步骤 4/4】增量写入 Xray 配置并启动服务${C_RESET}\n"
   cp -a "$XRAY_CONF" "${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
 
-  python3 - "$XRAY_CONF" "$port" "$uuid" "$sni" "$priv_key" "$sid" <<'PY'
+  local listen_addr="0.0.0.0"
+  (( HAS_IPV6 == 1 )) && listen_addr="::"
+
+  python3 - "$XRAY_CONF" "$listen_addr" "$port" "$uuid" "$sni" "$priv_key" "$sid" <<'PY'
 import json, sys
-path, port, uuid, sni, priv, sid = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+path, listen_addr, port, uuid, sni, priv, sid = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
+)
 with open(path, "r", encoding="utf-8") as f:
     cfg = json.load(f)
 
 cfg["inbounds"] = [ib for ib in cfg.get("inbounds", []) if ib.get("tag") != "vless-reality-in"]
 cfg["inbounds"].append({
     "tag": "vless-reality-in",
-    "listen": "0.0.0.0",
+    "listen": listen_addr,
     "port": port,
     "protocol": "vless",
     "settings": {
@@ -1089,7 +1295,7 @@ PY
   sleep 1
 
   if systemctl is-active --quiet xray.service; then
-    ok "官方 Xray-core（VLESS + Reality）已启动运行！"
+    ok "官方 Xray-core（VLESS + Reality）已启动运行！（出站策略: ${XRAY_DOMAIN_STRATEGY}）"
   else
     err "Xray 启动失败，最近日志："
     journalctl -u xray.service -n 20 --no-pager
@@ -1097,8 +1303,10 @@ PY
     return 1
   fi
 
+  local primary_ip
+  primary_ip="$(server_primary_ip)"
   local json_payload
-  json_payload="$(python3 - "$SERVER_IPV4" "$port" "$uuid" "$sni" "$pub_key" "$sid" <<'PY'
+  json_payload="$(python3 - "$primary_ip" "$port" "$uuid" "$sni" "$pub_key" "$sid" <<'PY'
 import json, sys
 print(json.dumps({
   "server": sys.argv[1],
@@ -1115,6 +1323,7 @@ PY
 
   echo ""
   print_reality_client_info
+  printf "\n${C_DIM}提示：若晚高峰电信 163 下行偏慢，可在主菜单选 8) 开启官方 TCP Brutal v2 为本节点提速（随时可一键退回原版 BBR）。${C_RESET}\n"
   prompt_optional_clash
   pause
 }
@@ -1123,6 +1332,8 @@ PY
 deploy_vless_cf() {
   title "部署方案 3：官方 Xray VLESS + WS/XHTTP + TLS + Cloudflare CDN 优选 IP"
   ensure_dependencies
+  probe_ip_stack 1
+  echo ""
   setup_bbr_and_buffers
   install_official_xray_bin 0 || { pause; return 1; }
   ensure_xray_base_config
@@ -1170,15 +1381,21 @@ deploy_vless_cf() {
   # 3. Domain & Cloudflare guidance
   echo ""
   printf "${C_BOLD}【步骤 3/5】配置域名（引导接入 Cloudflare）${C_RESET}\n"
-  printf "  ${C_YELLOW}▶ 请按以下步骤在 Cloudflare 完成解析（已完成可直接回车输入域名）：${C_RESET}\n"
+  local primary_ip
+  primary_ip="$(server_primary_ip)"
+  printf "  ${C_YELLOW}▶ 请按以下步骤在 Cloudflare 完成解析（已完成可直接输入域名）：${C_RESET}\n"
   printf "    1. 登录 Cloudflare（https://dash.cloudflare.com）将你的一级域名托管到 CF；\n"
-  printf "    2. 进入 ${C_BOLD}DNS -> 记录${C_RESET}，添加一条 ${C_BOLD}A 记录${C_RESET}（例如名称填 cdn）指向本机 IP：${C_GREEN}${SERVER_IPV4}${C_RESET}；\n"
+  if (( HAS_IPV4 == 1 )); then
+    printf "    2. 进入 ${C_BOLD}DNS -> 记录${C_RESET}，添加一条 ${C_BOLD}A 记录${C_RESET}（如名称填 cdn）指向本机 IPv4：${C_GREEN}${SERVER_IPV4}${C_RESET}；\n"
+  else
+    printf "    2. 进入 ${C_BOLD}DNS -> 记录${C_RESET}，添加一条 ${C_BOLD}AAAA 记录${C_RESET}（如名称填 cdn）指向本机 IPv6：${C_GREEN}${SERVER_IPV6}${C_RESET}；\n"
+  fi
   printf "    3. ${C_YELLOW}${C_BOLD}务必开启橙色小云朵（Proxied / 已代理）${C_RESET}；\n"
   printf "    4. 进入 ${C_BOLD}SSL/TLS -> 概述${C_RESET}，加密模式设为 ${C_BOLD}完全（Full）${C_RESET}（若下文粘贴 CF 源站证书则可选“完全严格”）；\n"
   printf "    5. 进入 ${C_BOLD}网络（Network）${C_RESET}，确认 ${C_BOLD}WebSockets${C_RESET} 已开启。\n\n"
   local domain
   while true; do
-    read -r -p "请输入已接入 Cloudflare 的完整域名（如 cdn.707528.xyz）: " domain
+    read -r -p "请输入已接入 Cloudflare 的完整域名（如 cdn.example.xyz）: " domain
     domain="$(printf '%s' "$domain" | tr -d '[:space:]')"
     [[ -n "$domain" && "$domain" == *.* ]] && break
     err "请输入有效的域名。"
@@ -1187,7 +1404,8 @@ deploy_vless_cf() {
   local resolved
   resolved="$(python3 -c 'import socket,sys
 try:
-  print(socket.gethostbyname(sys.argv[1]))
+  addrs = {r[4][0] for r in socket.getaddrinfo(sys.argv[1], None)}
+  print(",".join(sorted(addrs)))
 except Exception:
   pass' "$domain")"
   if [[ -n "$resolved" ]]; then
@@ -1242,24 +1460,26 @@ except Exception:
 
   cp -a "$XRAY_CONF" "${XRAY_CONF}.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
 
-  python3 - "$XRAY_CONF" "$port" "$uuid" "$transport" "$path" "$domain" "$cert_file" "$key_file" <<'PY'
+  local listen_addr="0.0.0.0"
+  (( HAS_IPV6 == 1 )) && listen_addr="::"
+
+  python3 - "$XRAY_CONF" "$listen_addr" "$port" "$uuid" "$transport" "$path" "$domain" "$cert_file" "$key_file" <<'PY'
 import json, sys
-path_cfg, port, uuid, transport, uri_path, domain, cert_f, key_f = (
-    sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
+path_cfg, listen_addr, port, uuid, transport, uri_path, domain, cert_f, key_f = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9]
 )
 with open(path_cfg, "r", encoding="utf-8") as f:
     cfg = json.load(f)
 
-cfg["inbounds"] = [ib for ib in cfg.get("inbounds", []) if ib.get("tag") != "vless-cf-in"]
+cfg["inbounds"] = [ib for ib in cfg.get("inbounds", []) if ib.get("tag") not in ("vless-cf-in", "vless-cf-ws-in")]
 
 if transport == "xhttp":
-    alpn = ["h2", "http/1.1"]
     stream = {
         "network": "xhttp",
         "security": "tls",
         "tlsSettings": {
             "minVersion": "1.2",
-            "alpn": alpn,
+            "alpn": ["h2", "http/1.1"],
             "certificates": [{"certificateFile": cert_f, "keyFile": key_f}]
         },
         "xhttpSettings": {
@@ -1285,7 +1505,7 @@ else:
 
 cfg["inbounds"].append({
     "tag": "vless-cf-in",
-    "listen": "0.0.0.0",
+    "listen": listen_addr,
     "port": port,
     "protocol": "vless",
     "settings": {
@@ -1350,34 +1570,330 @@ PY
   pause
 }
 
+# ------------------------------ Module 4: TCP Brutal v2 -----------------------
+kernel_ge_510() {
+  python3 - "$(uname -r)" <<'PY'
+import re, sys
+m = re.match(r'^(\d+)\.(\d+)', sys.argv[1])
+if not m:
+    sys.exit(1)
+maj, minor = int(m.group(1)), int(m.group(2))
+sys.exit(0 if (maj > 5 or (maj == 5 and minor >= 10)) else 1)
+PY
+}
+
+brutal_is_loaded() {
+  lsmod 2>/dev/null | grep -qw "brutal" && [[ -x "$BRUTALCTL_BIN" ]]
+}
+
+brutal_rule_count() {
+  if [[ ! -f "$BUDS_BRUTAL_FILE" ]]; then
+    echo 0
+    return
+  fi
+  python3 - "$BUDS_BRUTAL_FILE" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+    print(len(d) if isinstance(d, dict) else 0)
+except Exception:
+    print(0)
+PY
+}
+
+apply_saved_brutal_rules() {
+  # Used both interactively and by buds-tcp-brutal.service on boot
+  modprobe brutal 2>/dev/null || true
+  if [[ ! -x "$BRUTALCTL_BIN" || ! -f "$BUDS_BRUTAL_FILE" ]]; then
+    return 0
+  fi
+  # Always guarantee system default stays bbr (official safety requirement!)
+  local cur_cc
+  cur_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo bbr)"
+  if [[ "$cur_cc" == "brutal" ]]; then
+    sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+  fi
+
+  while IFS=$'\t' read -r prefix rate; do
+    [[ -n "$prefix" && -n "$rate" ]] && "$BRUTALCTL_BIN" add "$prefix" "$rate" >/dev/null 2>&1 || true
+  done < <(python3 - "$BUDS_BRUTAL_FILE" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+    for k, v in d.items():
+        print(f"{k}\t{v}")
+except Exception:
+    pass
+PY
+  )
+}
+
+setup_brutal_persistence_service() {
+  cat > /etc/systemd/system/buds-tcp-brutal.service <<EOF
+[Unit]
+Description=Buds Official TCP Brutal v2 Rules Loader
+Documentation=https://github.com/HyNetworks/tcp-brutal
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${BUDS_BIN} --apply-brutal-rules
+ExecStop=${BRUTALCTL_BIN} flush
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable buds-tcp-brutal.service >/dev/null 2>&1
+}
+
+install_official_tcp_brutal() {
+  if ! kernel_ge_510; then
+    err "当前内核版本为 $(uname -r)，官方 TCP Brutal v2 需要 Linux 5.10 或更高版本！"
+    return 1
+  fi
+  if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
+    warn "暂未检测到当前内核 $(uname -r) 的 build 目录，官方脚本将尝试自动安装 linux-headers（若系统刚升级过内核未重启可能失败）。"
+  fi
+  info "正在调用官方脚本安装 HyNetworks/tcp-brutal v2（DKMS 内核模块 + brutalctl）..."
+  if ! bash <(curl -fsSL "$TCP_BRUTAL_URL"); then
+    err "TCP Brutal v2 安装失败，请检查内核头文件是否匹配当前运行内核 $(uname -r)。"
+    return 1
+  fi
+  modprobe brutal 2>/dev/null || true
+  # Enforce official rule: system default CC must stay bbr!
+  sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+  if brutal_is_loaded; then
+    ok "官方 TCP Brutal v2 已安装并加载就绪！（系统默认拥塞控制保持 bbr 不变）"
+    return 0
+  else
+    err "模块未成功加载（brutal 不在 lsmod 中或缺少 brutalctl）。"
+    return 1
+  fi
+}
+
+brutal_save_rule() {
+  local prefix="$1" rate="$2"
+  python3 - "$BUDS_BRUTAL_FILE" "$prefix" "$rate" <<'PY'
+import json, os, sys
+path, prefix, rate = sys.argv[1], sys.argv[2], int(sys.argv[3])
+d = {}
+if os.path.exists(path):
+    try:
+        d = json.load(open(path, "r", encoding="utf-8"))
+    except Exception:
+        d = {}
+d[prefix] = rate
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+}
+
+brutal_remove_rule() {
+  local prefix="$1"
+  python3 - "$BUDS_BRUTAL_FILE" "$prefix" <<'PY'
+import json, os, sys
+path, prefix = sys.argv[1], sys.argv[2]
+if not os.path.exists(path):
+    sys.exit(0)
+try:
+    d = json.load(open(path, "r", encoding="utf-8"))
+except Exception:
+    d = {}
+d.pop(prefix, None)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+}
+
+manage_tcp_brutal_menu() {
+  while true; do
+    title "官方 TCP Brutal v2 加速管理（HyNetworks/tcp-brutal）"
+    printf "  ${C_DIM}说明：TCP Brutal v2 作用于服务器所有 TCP 出站（如 VLESS + Reality TCP 443），无需客户端改任何配置！\n"
+    printf "       • 对 Hysteria 2（UDP）无副作用；系统默认拥塞控制永远保持 bbr，随时可一键无损退回原版。\n"
+    printf "       • 规则仅对「新建 TCP 连接」生效；修改同一前缀速率则会实时生效于已有连接。${C_RESET}\n\n"
+    if brutal_is_loaded; then
+      printf "  模块状态 : ${C_GREEN}● 已加载${C_RESET} | 持久化规则数: ${C_CYAN}%s${C_RESET} | 系统默认 CC: ${C_GREEN}%s${C_RESET}\n" \
+        "$(brutal_rule_count)" "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
+    else
+      printf "  模块状态 : ${C_DIM}○ 未安装 / 未加载${C_RESET} | 内核: ${C_CYAN}%s${C_RESET}\n" "$(uname -r)"
+    fi
+    hr
+    printf "  ${C_CYAN}1)${C_RESET} 安装 / 启用 TCP Brutal v2 并添加（或修改）加速规则\n"
+    printf "  ${C_CYAN}2)${C_RESET} 查看当前生效规则与实时连接数（brutalctl list）\n"
+    printf "  ${C_CYAN}3)${C_RESET} 删除单条加速规则\n"
+    printf "  ${C_CYAN}4)${C_RESET} ${C_YELLOW}一键退回原版纯 BBR（清空全部 Brutal 规则，保留模块随时可再开）${C_RESET}\n"
+    printf "  ${C_CYAN}5)${C_RESET} ${C_RED}彻底卸载 TCP Brutal v2（清空规则 + 官方卸载 DKMS 模块与 brutalctl）${C_RESET}\n"
+    printf "  ${C_CYAN}0)${C_RESET} 返回主菜单\n"
+    hr
+    read -r -p "请选择 [0-5]: " bc
+    case "$bc" in
+      1)
+        if ! brutal_is_loaded; then
+          install_official_tcp_brutal || { pause; continue; }
+        fi
+        echo ""
+        printf "${C_BOLD}请选择加速目标前缀：${C_RESET}\n"
+        printf "  ${C_CYAN}1)${C_RESET} 指定家宽 IP 或 /16 网段（如 27.17.0.0/16 或 27.17.148.16/32，独享速率且不干扰其他 IP）[推荐]\n"
+        printf "  ${C_CYAN}2)${C_RESET} 全网 IPv4（0.0.0.0/0 — 个人单人自用省心，不怕家宽重拨换 IP）\n"
+        read -r -p "请选择 [默认 1]: " p_mode
+        p_mode="${p_mode:-1}"
+        local prefix="" rate=""
+        if [[ "$p_mode" == "2" ]]; then
+          prefix="0.0.0.0/0"
+        else
+          read -r -p "请输入目标 IP 或 CIDR（单 IP 自动补 /32，网段如 27.17.0.0/16）: " prefix
+          prefix="$(printf '%s' "$prefix" | tr -d '[:space:]')"
+          if [[ -z "$prefix" ]]; then
+            warn "已取消。"
+            continue
+          fi
+          if [[ "$prefix" != */* ]]; then
+            if [[ "$prefix" == *:* ]]; then prefix="${prefix}/128"; else prefix="${prefix}/32"; fi
+          fi
+        fi
+
+        echo ""
+        printf "  ${C_YELLOW}▶ 速率填写防坑提醒（官方建议）：${C_RESET}\n"
+        printf "    • 填写你家宽带实测可达的下载带宽（Mbps），切忌虚高（设过高只会制造额外丢包拖慢自己）。\n"
+        printf "    • 电信 163 晚高峰建议从 ${C_BOLD}60 ~ 100${C_RESET} Mbps 起步测试，实测稳定后再微调。\n"
+        read -r -p "请输入目标下行速率（Mbps，整数）[默认 80]: " rate
+        rate="${rate:-80}"
+        if ! [[ "$rate" =~ ^[0-9]+$ ]] || (( rate < 5 || rate > 10000 )); then
+          err "速率无效，请输入 5–10000 之间的整数。"
+          pause
+          continue
+        fi
+
+        if "$BRUTALCTL_BIN" add "$prefix" "$rate"; then
+          brutal_save_rule "$prefix" "$rate"
+          setup_brutal_persistence_service
+          ok "已启用 TCP Brutal 规则: ${prefix} -> ${rate} Mbps（已持久化开机自动生效）"
+          echo ""
+          "$BRUTALCTL_BIN" list 2>/dev/null || true
+          warn "提示：新规则仅对「新建 TCP 连接」生效；请在客户端关闭旧连接或重启一下代理核心后再测速！"
+        else
+          err "brutalctl add 执行失败，请检查前缀格式是否正确。"
+        fi
+        pause
+        ;;
+      2)
+        if brutal_is_loaded; then
+          echo ""
+          "$BRUTALCTL_BIN" list || true
+          echo ""
+          printf "${C_DIM}已持久化的规则文件 (%s)：${C_RESET}\n" "$BUDS_BRUTAL_FILE"
+          cat "$BUDS_BRUTAL_FILE" 2>/dev/null || true
+          echo ""
+        else
+          warn "TCP Brutal v2 尚未安装或未加载。"
+        fi
+        pause
+        ;;
+      3)
+        if ! brutal_is_loaded; then
+          warn "TCP Brutal v2 尚未安装。"
+          pause
+          continue
+        fi
+        "$BRUTALCTL_BIN" list || true
+        read -r -p "请输入要删除的前缀（如 27.17.0.0/16 或 0.0.0.0/0）: " del_p
+        del_p="$(printf '%s' "$del_p" | tr -d '[:space:]')"
+        if [[ -n "$del_p" ]]; then
+          "$BRUTALCTL_BIN" del "$del_p" 2>/dev/null || true
+          brutal_remove_rule "$del_p"
+          ok "已删除规则 ${del_p}（新连接将自动回退原版 BBR）。"
+        fi
+        pause
+        ;;
+      4)
+        read -r -p "确认清空全部 TCP Brutal 规则并一键退回原版纯 BBR？[y/N]: " c
+        if [[ "${c,,}" == "y" ]]; then
+          [[ -x "$BRUTALCTL_BIN" ]] && "$BRUTALCTL_BIN" flush 2>/dev/null || true
+          printf '{}' > "$BUDS_BRUTAL_FILE"
+          chmod 600 "$BUDS_BRUTAL_FILE"
+          systemctl disable --now buds-tcp-brutal.service >/dev/null 2>&1 || true
+          sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+          ok "已清空全部 TCP Brutal 规则，系统已 100% 退回原版纯 BBR！（模块已保留，随时可选 1 重新启用）"
+        fi
+        pause
+        ;;
+      5)
+        read -r -p "确认彻底卸载官方 TCP Brutal v2 内核模块与 brutalctl？[y/N]: " c
+        if [[ "${c,,}" == "y" ]]; then
+          [[ -x "$BRUTALCTL_BIN" ]] && "$BRUTALCTL_BIN" flush 2>/dev/null || true
+          printf '{}' > "$BUDS_BRUTAL_FILE"
+          chmod 600 "$BUDS_BRUTAL_FILE"
+          systemctl disable --now buds-tcp-brutal.service >/dev/null 2>&1 || true
+          rm -f /etc/systemd/system/buds-tcp-brutal.service
+          systemctl daemon-reload
+          bash <(curl -fsSL "$TCP_BRUTAL_URL") uninstall || true
+          sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+          ok "TCP Brutal v2 已彻底卸载并恢复原版纯 BBR。"
+        fi
+        pause
+        ;;
+      0) return 0 ;;
+      *) warn "无效选项。"; sleep 1 ;;
+    esac
+  done
+}
+
 # ------------------------------ Client Info Printers --------------------------
 print_hy2_client_info() {
-  local server port hop pw obfs sni insecure
+  local server port hop pw obfs_type obfs sni insecure ech
   server="$(node_get hy2 server)"
   [[ -z "$server" ]] && return 0
   port="$(node_get hy2 port)"
   hop="$(node_get hy2 hop_range)"
   pw="$(node_get hy2 password)"
+  obfs_type="$(node_get hy2 obfs_type)"
   obfs="$(node_get hy2 obfs_password)"
   sni="$(node_get hy2 sni)"
   insecure="$(node_get hy2 insecure)"
+  ech="$(node_get hy2 ech)"
+
+  # Backward compatibility with older nodes.json lacking obfs_type
+  if [[ -z "$obfs_type" ]]; then
+    if [[ -n "$obfs" ]]; then obfs_type="salamander"; else obfs_type="none"; fi
+  fi
 
   local link_port="$port"
   [[ -n "$hop" ]] && link_port="${hop%%-*}"
+  local host_fmt="$server"
+  [[ "$server" == *:* ]] && host_fmt="[${server}]"
+
   local qs="sni=$(urlencode "$sni")"
   [[ -n "$hop" ]] && qs="${qs}&mport=${hop}"
-  [[ -n "$obfs" ]] && qs="${qs}&obfs=salamander&obfs-password=$(urlencode "$obfs")"
+  if [[ "$obfs_type" == "salamander" && -n "$obfs" ]]; then
+    qs="${qs}&obfs=salamander&obfs-password=$(urlencode "$obfs")"
+  elif [[ "$obfs_type" == "gecko" && -n "$obfs" ]]; then
+    qs="${qs}&obfs=gecko&obfs-password=$(urlencode "$obfs")"
+  fi
+  [[ -n "$ech" ]] && qs="${qs}&ech=$(urlencode "$ech")"
   [[ "$insecure" == "True" || "$insecure" == "true" ]] && qs="${qs}&insecure=1"
 
-  local uri="hysteria2://$(urlencode "$pw")@${server}:${link_port}/?${qs}#Buds-HY2"
+  local uri="hysteria2://$(urlencode "$pw")@${host_fmt}:${link_port}/?${qs}#Buds-HY2"
 
-  title "Hysteria 2 客户端配置（v2rayN / 手机端通用）"
+  title "Hysteria 2 客户端配置（v2rayN / 官方核心 / 手机端通用）"
   printf "  服务器地址 : ${C_GREEN}%s${C_RESET}\n" "$server"
   printf "  连接端口   : ${C_GREEN}%s${C_RESET}%s\n" "$link_port" "${hop:+ (端口跳跃: ${hop})}"
   printf "  SNI        : ${C_GREEN}%s${C_RESET}\n" "$sni"
   printf "  认证密码   : ${C_YELLOW}%s${C_RESET}\n" "$pw"
-  [[ -n "$obfs" ]] && printf "  混淆类型   : salamander | 混淆密码: ${C_YELLOW}%s${C_RESET}\n" "$obfs"
-  printf "  建议设置   : 上下行带宽留空/填 0（自动 BBR，降低家宽 UDP QoS 断流风险）\n"
+  if [[ "$obfs_type" == "none" ]]; then
+    printf "  伪装模式   : ${C_GREEN}纯 HTTP/3 伪装（无混淆，推荐在 v2rayN 切官方 hysteria2 核心启用 Chrome 指纹模仿）${C_RESET}\n"
+  else
+    printf "  混淆模式   : %s | 混淆密码: ${C_YELLOW}%s${C_RESET}\n" "$obfs_type" "$obfs"
+  fi
+  [[ -n "$ech" ]] && printf "  ECH 配置   : ${C_GREEN}已启用${C_RESET}（已自动带入分享链接 &ech=...）\n"
   echo ""
   printf "${C_BOLD}v2rayN / 通用分享链接：${C_RESET}\n"
   printf "${C_CYAN}%s${C_RESET}\n" "$uri"
@@ -1394,7 +1910,9 @@ print_reality_client_info() {
   sid="$(node_get reality short_id)"
   fp="$(node_get reality fp)"
 
-  local uri="vless://${uuid}@${server}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=${fp}&pbk=${pbk}&sid=${sid}&type=tcp#Buds-Reality-TCP"
+  local host_fmt="$server"
+  [[ "$server" == *:* ]] && host_fmt="[${server}]"
+  local uri="vless://${uuid}@${host_fmt}:${port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=${fp}&pbk=${pbk}&sid=${sid}&type=tcp#Buds-Reality-TCP"
 
   title "VLESS + Vision + Reality 客户端配置（v2rayN / 手机端通用）"
   printf "  服务器 IP  : ${C_GREEN}%s${C_RESET} | 端口: ${C_GREEN}%s (TCP)${C_RESET}\n" "$server" "$port"
@@ -1455,54 +1973,61 @@ show_cf_preferred_ip_guide() {
   [[ -z "$port" ]] && port="8443"
   [[ -z "$domain" ]] && domain="cdn.你的域名.xyz"
 
-  title "Cloudflare 国内优选 IP 测速与提速实战指南"
+  title "Cloudflare 国内优选 IP 测速与避坑实战指南"
   cat <<EOF
-【原理】
-  你家电脑 --(走最快的 CF 优选 IP)--> Cloudflare 边缘 --(CF 骨干回源)--> 你的 VPS --> 目标网站
-  ※ 目标网站（Gemini/ChatGPT/YouTube）看到的出口 IP 依然是你 VPS 自己的 IP，不会触发 CF IP 风控！
+【原理与运营商适配提醒】
+  你家电脑 --(CF优选IP)--> Cloudflare 边缘 --(CF回源)--> 你的 VPS --> 目标网站
+  • 落地出口依然是你自己 VPS 的 IP，不会因为用优选 IP 额外触发 Gemini/ChatGPT/YouTube 风控。
+  • 实测经验：移动 / 联通宽带套 CF 优选 IP 提速非常明显；中国电信晚高峰对 CF 免费段容易绕欧洲
+    (AMS/FRA)，如果电信实测提速有限，推荐改用方案 2 (VLESS + Reality) + 选项 8 (官方 TCP Brutal v2)！
 
-【第 1 步：在家里/本地电脑下载官方开源测速工具 CloudflareST】
+【第 1 步：在本地电脑下载官方开源测速工具 CloudflareST (cfst)】
   项目地址：https://github.com/XIU2/CloudflareSpeedTest/releases
 
-  • Windows PowerShell 一键下载解压（直接复制运行）：
+  • Windows PowerShell 一键下载解压：
     mkdir C:\CFST -Force; cd C:\CFST
     curl.exe -L -o cfst.zip https://github.com/XIU2/CloudflareSpeedTest/releases/latest/download/cfst_windows_amd64.zip
     Expand-Archive -Path cfst.zip -DestinationPath . -Force
 
-  • Linux / macOS 终端下载示例（amd64）：
+  • Linux / macOS 下载示例（amd64）：
     mkdir -p ~/cfst && cd ~/cfst
     curl -fSL -o cfst.tar.gz https://github.com/XIU2/CloudflareSpeedTest/releases/latest/download/cfst_linux_amd64.tar.gz
     tar -xzf cfst.tar.gz
 
-【第 2 步：针对本节点端口 (${port}) 实测优选 IP（务必先关闭本地代理再测！）】
-  ※ 避坑提醒（解压后目录里有 3 个可执行文件，别点错！）：
-    • cfst.exe        — 纯测速主程序【用这个！】只测速写 result.csv，不改系统文件。
-    • cfst_hosts.bat  — 自动改 Windows hosts 的脚本（首次运行会让你把 hosts 里 CF 域名统一改成占位 IP 如 1.1.1.1；Clash Fake-IP 通常不走 hosts，用代理节点别点它）。
-    • cfst_3proxy.bat — 给 3proxy 本地转发工具用的脚本，v2rayN / Clash Verge 无需使用。
+【第 2 步：三大必看避坑点（防止卡 0/5 或测出 IP 全变 -1！）】
+  1) 解压后有 3 个程序，别点错：
+     • cfst.exe        — 纯测速主程序【用这个！】只测速写 result.csv，不改系统文件。
+     • cfst_hosts.bat  — 自动改 Windows hosts 的脚本（首次会让把 hosts 统一改成占位 IP 如 1.1.1.1；
+                         Clash Fake-IP 通常不走 hosts，代理节点别点它）。
+     • cfst_3proxy.bat — 给 3proxy 本地转发工具用的脚本，v2rayN / Clash Verge 无需使用。
 
-  • Windows PowerShell（在解压目录空白处 Shift+右键 -> 在终端打开，然后运行）：
-    .\cfst.exe -tp ${port} -tl 250 -sl 5 -dn 5
+  2) 必须加 -url 替换已 403 失效的默认测速源：
+     cfst 内置的 cf.xiu2.xyz 目前返回 HTTP 403，不加 -url 下载速度会永远卡在 0/5！
+     请指定 Cloudflare 官方测速流：-url "https://speed.cloudflare.com/__down?bytes=50000000"
 
-  • Linux / macOS 运行：
-    ./cfst -tp ${port} -tl 250 -sl 5 -dn 5
+  3) 必须过滤会报 403 (error code: 1034) 的 CF 企业段：
+     默认 ip.txt 里的 104.16.x.x / 172.64.x.x / 198.41.x.x 等企业段测速最快，但对免费版域名会直接
+     返回 403 导致客户端变 -1！请先备份 ip.txt，将其内容替换为以下免费版可用段：
+       104.17.0.0/16
+       104.18.0.0/16
+       104.21.0.0/16
+       104.24.0.0/14
+       162.159.0.0/16
+       172.67.0.0/16
+       188.114.96.0/22
 
-  参数含义：
-    -tp ${port}  指定测试端口（必须与你的 CF 节点端口一致，支持 443/2053/2083/2087/2096/8443）
-    -tl 250   只保留平均延迟 <= 250ms 的 IP
-    -sl 5     只保留实测下载速度 >= 5 MB/s（40 Mbps）的 IP（网络好可改 -sl 10）
-    -dn 5     测出 5 个达标 IP 即停止（更快出结果）
+【第 3 步：针对端口 (${port}) 实测优选 IP（务必先关闭本地代理！）】
+  • Windows PowerShell（在文件夹空白处 Shift+右键 -> 在终端打开）：
+    .\cfst.exe -tp ${port} -url "https://speed.cloudflare.com/__down?bytes=50000000" -tl 180 -sl 3 -dn 5
 
-  测完后看窗口第 1 行或同目录 result.csv，挑选「下载速度最快、丢包率为 0」的 IP！
+  • Linux / macOS：
+    ./cfst -tp ${port} -url "https://speed.cloudflare.com/__down?bytes=50000000" -tl 180 -sl 3 -dn 5
 
-【第 3 步：把优选 IP 填进客户端（最关键：只改地址，不改 SNI 和 Host！）】
-  • v2rayN：
-      编辑该节点 -> 「地址 (Address)」改为测出的优选 IP（例如 104.16.x.x）
-      保持「伪装域名 (Host)」= ${domain}
-      保持「SNI」            = ${domain}
-      保持「端口」           = ${port}
-  • Clash Verge (YAML)：
-      把该节点的 server: ${domain} 改为 server: <测出的优选IP>
-      保持 servername: ${domain} 和 ws-opts.headers.Host: ${domain} 不变！
+  参数说明：-tp ${port} 对齐节点端口 | -tl 180 筛掉绕欧洲 200ms+ 节点 | -sl 3 下载下限 3MB/s | -dn 5 找 5 个即停
+
+【第 4 步：把优选 IP 填进客户端（只改地址，绝不改 SNI 和 Host！）】
+  • v2rayN：把「地址 (Address)」改为 result.csv 第 1 名 IP；保持 Host=${domain}、SNI=${domain}、端口=${port}
+  • Clash Verge：把 server: ${domain} 改为 server: <优选IP>；保持 servername 与 ws-opts.headers.Host 不变
 EOF
 }
 
@@ -1525,10 +2050,13 @@ generate_clash_verge_yaml() {
     return 1
   fi
 
-  python3 - "$BUDS_NODES_FILE" "$BUDS_CLASH_FILE" "$SERVER_IPV4" <<'PY'
+  local clash_ipv6="false"
+  [[ "$IP_STACK_MODE" == "ipv6" ]] && clash_ipv6="true"
+
+  python3 - "$BUDS_NODES_FILE" "$BUDS_CLASH_FILE" "$SERVER_IPV4" "$SERVER_IPV6" "$clash_ipv6" <<'PY'
 import json, os, sys
 
-nodes_file, out_file, vps_ip = sys.argv[1], sys.argv[2], sys.argv[3]
+nodes_file, out_file, vps_v4, vps_v6, clash_ipv6 = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 with open(nodes_file, "r", encoding="utf-8") as f:
     nodes = json.load(f)
 
@@ -1537,7 +2065,58 @@ proxy_names = []
 direct_domains = []
 warnings = []
 
-# 1. CF CDN node first (best for peak-hour anti-QoS)
+# 1. VLESS + Reality TCP
+if "reality" in nodes:
+    r = nodes["reality"]
+    name = "Buds-Reality-TCP"
+    proxy_names.append(name)
+    proxies_yaml.append(f"""  - name: "{name}"
+    type: vless
+    server: {r['server']}
+    port: {r['port']}
+    uuid: {r['uuid']}
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: {r['sni']}
+    reality-opts:
+      public-key: {r['public_key']}
+      short-id: {r['short_id']}
+    client-fingerprint: {r.get('fp', 'chrome')}""")
+
+# 2. Hysteria 2
+if "hy2" in nodes:
+    h = nodes["hy2"]
+    obfs_type = h.get("obfs_type", "salamander" if h.get("obfs_password") else "none")
+    if obfs_type == "gecko":
+        warnings.append("检测到 Hysteria 2 使用了实验性 Gecko 混淆：Clash Verge (Mihomo) 暂不支持 Gecko，建议用官方原版 hysteria 核心连接该节点。")
+    else:
+        name = "Buds-HY2"
+        proxy_names.append(name)
+        srv = h["server"]
+        if not all(ch.isdigit() or ch in ".:" for ch in srv):
+            direct_domains.append(srv)
+        hop = h.get("hop_range", "")
+        port = int(hop.split("-")[0]) if hop else int(h["port"])
+        lines = [
+            f'  - name: "{name}"',
+            "    type: hysteria2",
+            f"    server: {srv}",
+            f"    port: {port}",
+        ]
+        if hop:
+            lines.append(f'    ports: "{hop}"')
+            lines.append("    hop-interval: 30")
+        lines.append(f'    password: "{h["password"]}"')
+        if obfs_type == "salamander" and h.get("obfs_password"):
+            lines.append("    obfs: salamander")
+            lines.append(f'    obfs-password: "{h["obfs_password"]}"')
+        lines.append(f"    sni: {h['sni']}")
+        lines.append(f"    skip-cert-verify: {'true' if h.get('insecure') else 'false'}")
+        proxies_yaml.append("\n".join(lines))
+
+# 3. CF CDN node
 if "cf_cdn" in nodes:
     c = nodes["cf_cdn"]
     tr = c.get("transport", "ws")
@@ -1563,53 +2142,6 @@ if "cf_cdn" in nodes:
     else:
         warnings.append("检测到 CF 节点使用了 XHTTP 传输：Clash Verge (Mihomo) 仅部分最新 Alpha 内核支持 XHTTP，建议若需 Clash 完美兼容，可在方案 3 选用 WebSocket (WS)。")
 
-# 2. VLESS + Reality TCP
-if "reality" in nodes:
-    r = nodes["reality"]
-    name = "Buds-Reality-TCP"
-    proxy_names.append(name)
-    proxies_yaml.append(f"""  - name: "{name}"
-    type: vless
-    server: {r['server']}
-    port: {r['port']}
-    uuid: {r['uuid']}
-    network: tcp
-    tls: true
-    udp: true
-    flow: xtls-rprx-vision
-    servername: {r['sni']}
-    reality-opts:
-      public-key: {r['public_key']}
-      short-id: {r['short_id']}
-    client-fingerprint: {r.get('fp', 'chrome')}""")
-
-# 3. Hysteria 2
-if "hy2" in nodes:
-    h = nodes["hy2"]
-    name = "Buds-HY2"
-    proxy_names.append(name)
-    srv = h["server"]
-    if not all(ch.isdigit() or ch == "." for ch in srv):
-        direct_domains.append(srv)
-    hop = h.get("hop_range", "")
-    port = int(hop.split("-")[0]) if hop else int(h["port"])
-    lines = [
-        f'  - name: "{name}"',
-        "    type: hysteria2",
-        f"    server: {srv}",
-        f"    port: {port}",
-    ]
-    if hop:
-        lines.append(f'    ports: "{hop}"')
-        lines.append("    hop-interval: 30")
-    lines.append(f'    password: "{h["password"]}"')
-    if h.get("obfs_password"):
-        lines.append("    obfs: salamander")
-        lines.append(f'    obfs-password: "{h["obfs_password"]}"')
-    lines.append(f"    sni: {h['sni']}")
-    lines.append(f"    skip-cert-verify: {'true' if h.get('insecure') else 'false'}")
-    proxies_yaml.append("\n".join(lines))
-
 for w in warnings:
     print(f"[WARN] {w}", file=sys.stderr)
 
@@ -1621,20 +2153,22 @@ group_items = "\n".join(f"      - {n}" for n in proxy_names)
 direct_rules = []
 for d in sorted(set(direct_domains)):
     direct_rules.append(f"  - DOMAIN,{d},DIRECT")
-if vps_ip:
-    direct_rules.append(f"  - IP-CIDR,{vps_ip}/32,DIRECT,no-resolve")
+if vps_v4:
+    direct_rules.append(f"  - IP-CIDR,{vps_v4}/32,DIRECT,no-resolve")
+if vps_v6:
+    direct_rules.append(f"  - IP-CIDR6,{vps_v6}/128,DIRECT,no-resolve")
 
 yaml_text = f"""mixed-port: 7897
 allow-lan: false
 mode: rule
 log-level: info
-ipv6: false
+ipv6: {clash_ipv6}
 unified-delay: true
 tcp-concurrent: true
 
 dns:
   enable: true
-  ipv6: false
+  ipv6: {clash_ipv6}
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter:
@@ -1691,7 +2225,7 @@ PY
     echo ""
     printf "${C_YELLOW}▶ 使用方式：${C_RESET}\n"
     printf "  1. 在本地电脑执行下载（或直接复制下方完整 YAML 保存为 buds-clash.yaml）：\n"
-    printf "     ${C_CYAN}scp -P %s root@%s:%s ./buds-clash.yaml${C_RESET}\n" "$SSH_PORT" "$SERVER_IPV4" "$BUDS_CLASH_FILE"
+    printf "     ${C_CYAN}scp -P %s root@%s:%s ./buds-clash.yaml${C_RESET}\n" "$SSH_PORT" "$(server_primary_ip)" "$BUDS_CLASH_FILE"
     printf "  2. 打开 Clash Verge -> 订阅（Profiles）-> 直接把 .yaml 文件拖进窗口启用即可。\n"
     echo ""
     hr
@@ -1727,6 +2261,8 @@ except Exception:
     sys.exit(0)
 if "hy2" in d:
     print(f"{d['hy2']['port']}/udp")
+    if d["hy2"].get("tls_mode") == "acme":
+        print("80/tcp")
     if d["hy2"].get("hop_range"):
         print(f"{d['hy2']['hop_range'].replace('-', ':')}/udp")
 if "reality" in d:
@@ -1810,7 +2346,8 @@ uninstall_menu() {
   title "卸载与清理"
   printf "  ${C_CYAN}1)${C_RESET} 仅卸载 Hysteria 2（及端口跳跃规则）\n"
   printf "  ${C_CYAN}2)${C_RESET} 仅卸载 Xray-core（含 Reality + CF CDN）\n"
-  printf "  ${C_CYAN}3)${C_RESET} 全部卸载（含 buds 脚本自身）\n"
+  printf "  ${C_CYAN}3)${C_RESET} 仅卸载 TCP Brutal v2（恢复原版纯 BBR）\n"
+  printf "  ${C_CYAN}4)${C_RESET} 全部卸载（含 buds 脚本自身）\n"
   printf "  ${C_CYAN}0)${C_RESET} 返回\n"
   read -r -p "请选择: " dc
   case "$dc" in
@@ -1839,11 +2376,29 @@ uninstall_menu() {
       pause
       ;;
     3)
-      read -r -p "确认彻底卸载 Hysteria 2、Xray-core 及 buds? [y/N]: " c
+      read -r -p "确认彻底卸载 TCP Brutal v2? [y/N]: " c
       [[ "${c,,}" != "y" ]] && return 0
-      systemctl disable --now hysteria-server.service xray.service >/dev/null 2>&1 || true
+      [[ -x "$BRUTALCTL_BIN" ]] && "$BRUTALCTL_BIN" flush 2>/dev/null || true
+      printf '{}' > "$BUDS_BRUTAL_FILE"
+      systemctl disable --now buds-tcp-brutal.service >/dev/null 2>&1 || true
+      rm -f /etc/systemd/system/buds-tcp-brutal.service
+      systemctl daemon-reload
+      bash <(curl -fsSL "$TCP_BRUTAL_URL") uninstall || true
+      sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || true
+      ok "TCP Brutal v2 已彻底卸载。"
+      pause
+      ;;
+    4)
+      read -r -p "确认彻底卸载 Hysteria 2、Xray-core、TCP Brutal 及 buds? [y/N]: " c
+      [[ "${c,,}" != "y" ]] && return 0
+      systemctl disable --now hysteria-server.service xray.service buds-tcp-brutal.service >/dev/null 2>&1 || true
       clear_hy2_porthopping
-      rm -f /etc/systemd/system/hysteria-server.service /etc/systemd/system/xray.service "$HY2_BIN" "$XRAY_BIN" "$BUDS_BIN" /etc/sysctl.d/99-buds-network.conf
+      if brutal_is_loaded; then
+        "$BRUTALCTL_BIN" flush 2>/dev/null || true
+        bash <(curl -fsSL "$TCP_BRUTAL_URL") uninstall >/dev/null 2>&1 || true
+      fi
+      rm -f /etc/systemd/system/hysteria-server.service /etc/systemd/system/xray.service /etc/systemd/system/buds-tcp-brutal.service \
+        "$HY2_BIN" "$XRAY_BIN" "$BUDS_BIN" /etc/sysctl.d/99-buds-network.conf
       rm -rf "$HY2_CONF_DIR" "$XRAY_CONF_DIR" "$XRAY_ASSET_DIR" "$BUDS_DIR"
       systemctl daemon-reload
       ok "全部组件与 buds 已卸载清理完毕。"
@@ -1865,9 +2420,17 @@ status_badge() {
   fi
 }
 
+brutal_badge() {
+  if brutal_is_loaded; then
+    printf "${C_GREEN}● 已加载 (%s条规则)${C_RESET}" "$(brutal_rule_count)"
+  else
+    printf "${C_DIM}○ 未启用${C_RESET}"
+  fi
+}
+
 render_dashboard() {
   clear 2>/dev/null || true
-  local cc qdisc fw hy2_p hy2_h r_p cf_p
+  local cc qdisc fw hy2_p hy2_h r_p cf_p stack_txt
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo -)"
   qdisc="$(tc qdisc show dev "$DEFAULT_IFACE" 2>/dev/null | awk 'NR==1{print $2}')"
   fw="$(detect_firewall_backend)"
@@ -1875,12 +2438,18 @@ render_dashboard() {
   hy2_h="$(node_get hy2 hop_range)"
   r_p="$(node_get reality port)"
   cf_p="$(node_get cf_cdn port)"
+  case "$IP_STACK_MODE" in
+    dual) stack_txt="双栈(v4+v6)" ;;
+    ipv4) stack_txt="仅 IPv4" ;;
+    ipv6) stack_txt="仅 IPv6" ;;
+    *)    stack_txt="IPv4" ;;
+  esac
 
   printf "${C_CYAN}${C_BOLD}"
-  cat <<'BANNER'
+  cat <<BANNER
 ╔══════════════════════════════════════════════════════════════════════╗
-║        ____            __          官方原版多协议一键部署管理        ║
-║       / __ )__  ______/ /____      Official Hysteria2 & Xray-core    ║
+║        ____            __          官方原版多协议一键部署管理 v${BUDS_VERSION}  ║
+║       / __ )__  ______/ /____      Hysteria2 / Xray / TCP Brutal v2  ║
 ║      / __  / / / / __  / ___/      Ubuntu / Debian / CentOS / Rocky  ║
 ║     / /_/ / /_/ / /_/ (__  )                                         ║
 ║    /_____/\__,_/\__,_/____/        随时输入 buds 唤出本管理面板      ║
@@ -1889,10 +2458,10 @@ BANNER
   printf "${C_RESET}"
 
   printf "  ${C_BOLD}系统信息${C_RESET} : %s (%s / %s)\n" "$OS_PRETTY" "$(uname -r)" "$ARCH_STD"
-  printf "  ${C_BOLD}公网地址${C_RESET} : IPv4 ${C_GREEN}%s${C_RESET} | IPv6 ${C_DIM}%s${C_RESET} | 网卡 ${C_CYAN}%s${C_RESET}\n" \
-    "${SERVER_IPV4:-未知}" "${SERVER_IPV6:-无}" "$DEFAULT_IFACE"
-  printf "  ${C_BOLD}网络优化${C_RESET} : 拥塞控制 ${C_GREEN}%s${C_RESET} | 队列 ${C_GREEN}%s${C_RESET} | 防火墙 ${C_YELLOW}%s${C_RESET}\n" \
-    "$cc" "${qdisc:-unknown}" "$fw"
+  printf "  ${C_BOLD}网络探测${C_RESET} : ${C_CYAN}%s${C_RESET} | IPv4 ${C_GREEN}%s${C_RESET} | IPv6 ${C_DIM}%s${C_RESET} | 网卡 %s\n" \
+    "$stack_txt" "${SERVER_IPV4:-无}" "${SERVER_IPV6:-无}" "$DEFAULT_IFACE"
+  printf "  ${C_BOLD}网络优化${C_RESET} : 拥塞控制 ${C_GREEN}%s${C_RESET} | 队列 ${C_GREEN}%s${C_RESET} | TCP Brutal %b | 防火墙 ${C_YELLOW}%s${C_RESET}\n" \
+    "$cc" "${qdisc:-unknown}" "$(brutal_badge)" "$fw"
   printf "  ${C_BOLD}服务状态${C_RESET} : Hysteria2 %b %s  |  Xray-core %b %s\n" \
     "$(status_badge hysteria-server.service)" \
     "${hy2_p:+[UDP:${hy2_p}${hy2_h:+ Hop:${hy2_h}}]}" \
@@ -1901,32 +2470,40 @@ BANNER
   hr
 
   printf "${C_BOLD}  请选择要部署的官方协议方案（支持三路共存、按需叠加）：${C_RESET}\n"
-  printf "    ${C_CYAN}${C_BOLD}1)${C_RESET} 部署 ${C_GREEN}Hysteria 2${C_RESET}（官方原版 + UDP 端口跳跃 + 自动开启 BBR/fq/16MB缓冲）\n"
+  printf "    ${C_CYAN}${C_BOLD}1)${C_RESET} 部署 ${C_GREEN}Hysteria 2${C_RESET}（默认纯 HTTP/3 + Chrome 指纹/可选 ECH + 端口跳跃 + BBR）\n"
   printf "    ${C_CYAN}${C_BOLD}2)${C_RESET} 部署 ${C_GREEN}VLESS + XTLS-Vision + Reality${C_RESET}（官方 Xray TCP 443，抗家宽 UDP QoS）\n"
   printf "    ${C_CYAN}${C_BOLD}3)${C_RESET} 部署 ${C_GREEN}VLESS + WS/XHTTP + TLS + Cloudflare CDN${C_RESET}（官方 Xray + 优选 IP 提速）\n"
   hr
-  printf "${C_BOLD}  节点配置、转换与运维管理：${C_RESET}\n"
+  printf "${C_BOLD}  节点配置、加速与运维管理：${C_RESET}\n"
   printf "    ${C_CYAN}4)${C_RESET} 查看已部署节点信息与 v2rayN 分享链接\n"
   printf "    ${C_CYAN}5)${C_RESET} ${C_MAGENTA}一键转换为 Clash Verge (Mihomo) 订阅配置文件${C_RESET}\n"
-  printf "    ${C_CYAN}6)${C_RESET} 查看 Cloudflare 国内优选 IP 测速与使用指南\n"
+  printf "    ${C_CYAN}6)${C_RESET} 查看 Cloudflare 国内优选 IP 测速与避坑指南\n"
   printf "    ${C_CYAN}7)${C_RESET} 端口放行检测与防火墙管理\n"
-  printf "    ${C_CYAN}8)${C_RESET} 一键开启 BBR + fq + 16MB TCP/UDP 缓冲区优化\n"
-  printf "    ${C_CYAN}9)${C_RESET} 查看服务实时日志\n"
-  printf "   ${C_CYAN}10)${C_RESET} 升级官方 Hysteria 2 / Xray-core 内核\n"
-  printf "   ${C_CYAN}11)${C_RESET} 卸载清理\n"
+  printf "    ${C_CYAN}8)${C_RESET} ${C_YELLOW}官方 TCP Brutal v2 加速管理（加速 TCP 节点 / 一键退回原版 BBR）${C_RESET}\n"
+  printf "    ${C_CYAN}9)${C_RESET} 一键开启 BBR + fq + 16MB TCP/UDP 缓冲区优化\n"
+  printf "   ${C_CYAN}10)${C_RESET} 查看服务实时日志\n"
+  printf "   ${C_CYAN}11)${C_RESET} 升级官方内核与 buds 脚本\n"
+  printf "   ${C_CYAN}12)${C_RESET} 卸载清理\n"
   printf "    ${C_CYAN}0)${C_RESET} 退出\n"
   hr
 }
 
 main() {
   require_root
-  self_install
   detect_system
-  detect_public_ips
+
+  # Non-interactive boot hook for buds-tcp-brutal.service
+  if [[ "${1:-}" == "--apply-brutal-rules" ]]; then
+    apply_saved_brutal_rules
+    exit 0
+  fi
+
+  self_install
+  probe_ip_stack 0
 
   while true; do
     render_dashboard
-    read -r -p "请输入数字选项 [0-11]: " choice
+    read -r -p "请输入数字选项 [0-12]: " choice
     case "$choice" in
       1)  deploy_hysteria2 ;;
       2)  deploy_vless_reality ;;
@@ -1935,12 +2512,13 @@ main() {
       5)  generate_clash_verge_yaml 1 ;;
       6)  show_cf_preferred_ip_guide; pause ;;
       7)  check_firewall_and_ports_menu ;;
-      8)  ensure_dependencies; setup_bbr_and_buffers; pause ;;
-      9)  view_logs_menu ;;
-      10) ensure_dependencies; upgrade_official_cores ;;
-      11) uninstall_menu ;;
+      8)  ensure_dependencies; manage_tcp_brutal_menu ;;
+      9)  ensure_dependencies; setup_bbr_and_buffers; pause ;;
+      10) view_logs_menu ;;
+      11) ensure_dependencies; upgrade_official_cores ;;
+      12) uninstall_menu ;;
       0)  printf "${C_GREEN}再见！随时输入 buds 即可再次打开管理界面。${C_RESET}\n"; exit 0 ;;
-      *)  warn "无效选项，请输入 0–11 之间的数字。"; sleep 1 ;;
+      *)  warn "无效选项，请输入 0–12 之间的数字。"; sleep 1 ;;
     esac
   done
 }

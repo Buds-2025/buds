@@ -8,33 +8,32 @@
 curl -fsSL https://raw.githubusercontent.com/Buds-2025/buds/main/buds.sh -o /usr/local/bin/buds && chmod +x /usr/local/bin/buds && buds
 ```
 
-安装完成后，随时在服务器输入 `buds` 即可再次打开交互式管理界面。
+安装完成后，随时在服务器输入 `buds` 即可再次打开交互式管理面板（菜单 `11)` 支持从 GitHub 一键更新脚本与官方内核）。
 
-## 支持的三种官方方案（可共存叠加）
+## 核心功能（纯官方上游，可共存叠加）
 
-1. **Hysteria 2（官方 `apernet/hysteria`）**
-   - 自动开启 **BBR + `fq` 队列热生效 + 16 MB TCP/UDP 缓冲区**
-   - 支持 **UDP 端口跳跃**（`nftables` 独立表持久化，不冲突 `ufw`/`firewalld`）
-   - 支持 ACME 自动签发 Let's Encrypt 证书（引导 CF 灰云解析）或 10 年自签证书、Salamander 混淆
-2. **VLESS + XTLS-Vision + Reality（官方 `XTLS/Xray-core`，SHA-256 校验）**
-   - 纯 TCP `443` 伪装标准 HTTPS，绕开家宽 UDP QoS 断流
-   - 内置零告警优质目标站，支持自动测速选最快，无需自有域名与证书
-3. **VLESS + WS / XHTTP + TLS + Cloudflare CDN + 优选 IP（官方 `XTLS/Xray-core`）**
-   - 适配 Cloudflare 官方 6 个 HTTPS 代理端口（`443 / 2053 / 2083 / 2087 / 2096 / 8443`，默认 `8443` 与 Reality 共存）
-   - 自动生成 10 年 ECDSA 源站证书（或粘贴 CF Origin 证书），内置 Cloudflare 解析与 **`cfst.exe` 优选 IP 测速避坑指南**
+- **自动探测 IPv4 / IPv6 网络栈**：启动与部署时自动实测公网 IPv4 / IPv6 出站连通性并展示结果，按需自动配置纯 IPv4（`mode: 4` / `UseIPv4`）、纯 IPv6 或双栈出站，根除纯 IPv4 机器的 `dial tcp6: network is unreachable` 报错。
+- **1) Hysteria 2（官方 `apernet/hysteria`）**
+  - 伪装/混淆 **3 选 1**，默认推荐 **纯 HTTP/3 伪装（无混淆，兼容官方 Chrome QUIC 指纹模仿 + 可选 ECH 加密 SNI）**，另可选 Salamander / 实验性 Gecko
+  - 自动开启 **BBR + `fq` 队列热生效 + 16 MB 缓冲区**、支持 **UDP 端口跳跃**（独立 `nftables` 表持久化，不与 `ufw`/`firewalld` 冲突）与服务端温和 BBR 保护
+- **2) VLESS + XTLS-Vision + Reality（官方 `XTLS/Xray-core`，SHA-256 校验）**
+  - 纯 TCP `443` 伪装标准 HTTPS，绕开家宽 UDP QoS 断流；内置零告警优质目标站与自动测速选优
+- **3) VLESS + WS / XHTTP + TLS + Cloudflare CDN + 优选 IP（官方 `XTLS/Xray-core`）**
+  - 适配 Cloudflare 官方 6 个 HTTPS 代理端口（`443 / 2053 / 2083 / 2087 / 2096 / 8443`，默认 `8443`），自动生成 10 年 ECDSA 源站证书（或粘贴 CF Origin 证书）
+- **4) 官方 TCP Brutal v2 加速模块（`HyNetworks/tcp-brutal`，菜单 `8)`）**
+  - 针对 `VLESS + Reality` 等所有 TCP 节点的晚高峰下行提速，**客户端零改动、服务器单边生效**
+  - 严格保持系统默认拥塞控制为 `bbr`，支持按目标 IP/网段或全网设速、开机持久化、以及**一键退回原版纯 BBR / 彻底卸载**
+- **客户端导出**：默认输出 v2rayN / 手机端通用分享链接；主菜单 `5)` 支持**按需一键转换为 Clash Verge (Mihomo) 完整配置文件**（默认不输出）。
 
-## 客户端配置与功能
+## Cloudflare 优选 IP 快速避坑提醒
 
-- **默认输出**：兼容 v2rayN / 手机端（v2rayNG / Shadowrocket 等）的标准分享链接。
-- **按需转 Clash Verge**：默认不输出，可在部署完成提示或主菜单选 `5)` 一键生成完整 Clash Verge (Mihomo) 配置文件（`/etc/buds/clash-verge.yaml`）。
-- **运维工具**：端口占用与防火墙放行检测（自动保护 SSH 端口）、实时日志、官方内核与脚本自更新、按组件卸载清理。
+在本地电脑下载 [CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest/releases) 解压后，先关闭本地代理，在目录内打开终端运行 **`cfst.exe`**（**不要点错 `cfst_hosts.bat` 或 `cfst_3proxy.bat`**）：
 
-## Cloudflare 优选 IP 快速提醒
-
-在本地电脑下载 [CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest/releases) 解压后，先关闭本地代理，在目录内打开终端运行主程序 `cfst.exe`（**不要点错 `cfst_hosts.bat` 或 `cfst_3proxy.bat`**）：
+1. 备份并精简 `ip.txt`，**剔除会对免费域名报 `403 (error 1034)` 的企业段**（`104.16` / `172.64` / `198.41`），仅保留免费可用段：`104.17.0.0/16`、`104.18.0.0/16`、`104.21.0.0/16`、`104.24.0.0/14`、`162.159.0.0/16`、`172.67.0.0/16`、`188.114.96.0/22`。
+2. 必须通过 `-url` 替换已 403 失效的默认测速源，并加 `-tl 180` 过滤绕欧洲节点：
 
 ```powershell
-.\cfst.exe -tp 8443 -tl 250 -sl 5 -dn 5
+.\cfst.exe -tp 8443 -url "https://speed.cloudflare.com/__down?bytes=50000000" -tl 180 -sl 3 -dn 5
 ```
 
-将测出的最快 IP 填入节点**地址（`server`）**，**`SNI` 与 `Host` 保持原域名不变**即可。
+3. 将测出的最快 IP 填入节点**地址（`server`）**，**`SNI` 与 `Host` 保持原域名不变**。*(注：移动/联通宽带优选提速明显；中国电信晚高峰对 CF 免费段易绕路，更推荐直连 `VLESS + Reality` 搭配官方 `TCP Brutal v2`。)*
