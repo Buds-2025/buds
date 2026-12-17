@@ -8,7 +8,7 @@
 curl -fsSL https://raw.githubusercontent.com/Buds-2025/buds/main/buds.sh -o /usr/local/bin/buds && chmod +x /usr/local/bin/buds && buds
 ```
 
-安装完成后，随时在服务器输入 `buds` 即可再次打开交互式管理面板（菜单 `11)` 支持从 GitHub 一键更新脚本与官方内核）。
+安装完成后，随时在服务器输入 `buds` 即可打开交互式管理面板；每次启动会自动检测 GitHub 新版本并在顶部提醒，输入 `u`（或选 `11)`）即可一键校验下载并原地热重启更新。
 
 ## 核心功能（纯官方上游，可共存叠加）
 

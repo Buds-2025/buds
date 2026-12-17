@@ -12,13 +12,16 @@
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-BUDS_VERSION="1.1.1"
+BUDS_VERSION="1.2.0"
 BUDS_DIR="/etc/buds"
 BUDS_NODES_FILE="${BUDS_DIR}/nodes.json"
 BUDS_BRUTAL_FILE="${BUDS_DIR}/brutal-rules.json"
 BUDS_CLASH_FILE="${BUDS_DIR}/clash-verge.yaml"
 BUDS_BIN="/usr/local/bin/buds"
+BUDS_REPO="Buds-2025/buds"
 BUDS_RAW_URL="https://raw.githubusercontent.com/Buds-2025/buds/main/buds.sh"
+BUDS_REMOTE_VER=""
+BUDS_UPDATE_STATUS="unknown" # latest | available | offline | unknown
 TCP_BRUTAL_URL="https://tcp.hy2.sh/"
 BRUTALCTL_BIN="/usr/local/bin/brutalctl"
 
@@ -2342,39 +2345,118 @@ view_logs_menu() {
   esac
 }
 
+# ------------------------------ Self Update Checker ---------------------------
+semver_gt() {
+  # Returns 0 if $1 > $2 (e.g. 1.2.1 > 1.2.0)
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+def parse(v):
+    nums = [int(x) for x in re.findall(r'\d+', v)]
+    return tuple(nums + [0] * (3 - len(nums)))
+sys.exit(0 if parse(sys.argv[1]) > parse(sys.argv[2]) else 1)
+PY
+}
+
+check_buds_update() {
+  # Fast non-blocking check (<=3s timeout), never hits GitHub API rate limits
+  local line ver
+  line="$(curl -fsSL --connect-timeout 2 --max-time 3 "${BUDS_RAW_URL}?t=$(date +%s)" 2>/dev/null | grep -m1 '^BUDS_VERSION=' || true)"
+  ver="$(printf '%s' "$line" | sed -E 's/^BUDS_VERSION="?([^"]+)"?/\1/' | tr -d '[:space:]')"
+  if [[ -z "$ver" ]]; then
+    BUDS_REMOTE_VER=""
+    BUDS_UPDATE_STATUS="offline"
+    return 1
+  fi
+  BUDS_REMOTE_VER="$ver"
+  if semver_gt "$ver" "$BUDS_VERSION"; then
+    BUDS_UPDATE_STATUS="available"
+  else
+    BUDS_UPDATE_STATUS="latest"
+  fi
+  return 0
+}
+
+update_buds_self() {
+  local interactive="${1:-1}"
+  if [[ "$interactive" == "1" ]]; then
+    title "检测并更新 buds 脚本（GitHub: ${BUDS_REPO}）"
+    info "正在向 GitHub 检测最新版本..."
+  fi
+  check_buds_update || true
+
+  if [[ "$BUDS_UPDATE_STATUS" == "offline" ]]; then
+    err "连接 GitHub 失败，请检查 VPS 网络后重试。"
+    [[ "$interactive" == "1" ]] && pause
+    return 1
+  fi
+
+  local commit_msg=""
+  commit_msg="$(curl -fsSL --connect-timeout 2 --max-time 3 "https://api.github.com/repos/${BUDS_REPO}/commits/main" 2>/dev/null \
+    | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("sha","")[:7] + " - " + d.get("commit",{}).get("message","").splitlines()[0])' 2>/dev/null || true)"
+
+  printf "  当前版本 : ${C_CYAN}v%s${C_RESET}\n" "$BUDS_VERSION"
+  printf "  远端版本 : ${C_GREEN}v%s${C_RESET}%s\n" "$BUDS_REMOTE_VER" "${commit_msg:+ (${commit_msg})}"
+
+  if [[ "$BUDS_UPDATE_STATUS" == "latest" && "$interactive" == "1" ]]; then
+    ok "当前已是最新版本！"
+    read -r -p "是否仍要强制从 GitHub 重新拉取覆盖最新 main？[y/N]: " f_ans
+    [[ "${f_ans,,}" != "y" ]] && { pause; return 0; }
+  elif [[ "$interactive" == "1" ]]; then
+    printf "  ${C_YELLOW}发现新版本 v%s！${C_RESET}\n" "$BUDS_REMOTE_VER"
+    read -r -p "立即下载更新并热重启 buds？[Y/n]: " u_ans
+    [[ "${u_ans,,}" == "n" ]] && return 0
+  fi
+
+  info "正在从 GitHub 下载 buds.sh 并进行 bash -n 语法校验..."
+  if curl -fsSL --connect-timeout 5 --max-time 20 "${BUDS_RAW_URL}?t=$(date +%s)" -o "${BUDS_BIN}.tmp" && bash -n "${BUDS_BIN}.tmp"; then
+    mv -f "${BUDS_BIN}.tmp" "$BUDS_BIN"
+    chmod 755 "$BUDS_BIN"
+    ok "buds 已更新至 v${BUDS_REMOTE_VER}！"
+    if [[ "$interactive" == "1" ]]; then
+      info "正在自动热重启进入新版 buds 面板..."
+      sleep 1
+      exec "$BUDS_BIN"
+    fi
+    return 0
+  else
+    rm -f "${BUDS_BIN}.tmp"
+    err "下载或语法校验失败，已保留原脚本未改动。"
+    [[ "$interactive" == "1" ]] && pause
+    return 1
+  fi
+}
+
 upgrade_official_cores() {
   title "升级官方内核与 buds 脚本"
-  printf "  ${C_CYAN}1)${C_RESET} 升级官方 Hysteria 2\n"
-  printf "  ${C_CYAN}2)${C_RESET} 升级官方 Xray-core（带 SHA-256 校验）\n"
-  printf "  ${C_CYAN}3)${C_RESET} 更新 buds 脚本自身（从 GitHub）\n"
-  printf "  ${C_CYAN}4)${C_RESET} 全部升级\n"
+  printf "  ${C_CYAN}1)${C_RESET} 检测并一键更新 buds 脚本自身（从 GitHub 热重启）\n"
+  printf "  ${C_CYAN}2)${C_RESET} 升级官方 Hysteria 2\n"
+  printf "  ${C_CYAN}3)${C_RESET} 升级官方 Xray-core（带 SHA-256 校验）\n"
+  printf "  ${C_CYAN}4)${C_RESET} 升级官方 TCP Brutal v2 内核模块\n"
+  printf "  ${C_CYAN}5)${C_RESET} 全部升级（内核 + buds 脚本）\n"
   printf "  ${C_CYAN}0)${C_RESET} 返回\n"
   read -r -p "请选择: " uc
   case "$uc" in
-    1)
-      install_official_hysteria_bin && systemctl restart hysteria-server.service 2>/dev/null || true
-      pause
-      ;;
+    1) update_buds_self 1 ;;
     2)
-      install_official_xray_bin 1 && systemctl restart xray.service 2>/dev/null || true
+      install_official_hysteria_bin && systemctl restart hysteria-server.service 2>/dev/null || true
       pause
       ;;
     3)
-      info "正在从 GitHub 更新 buds 脚本..."
-      if curl -fsSL "$BUDS_RAW_URL" -o "${BUDS_BIN}.tmp" && bash -n "${BUDS_BIN}.tmp"; then
-        mv -f "${BUDS_BIN}.tmp" "$BUDS_BIN"
-        chmod 755 "$BUDS_BIN"
-        ok "buds 脚本已更新，下次运行生效。"
-      else
-        rm -f "${BUDS_BIN}.tmp"
-        err "更新失败，请检查网络连接。"
-      fi
+      install_official_xray_bin 1 && systemctl restart xray.service 2>/dev/null || true
       pause
       ;;
     4)
+      install_official_tcp_brutal && apply_saved_brutal_rules
+      pause
+      ;;
+    5)
       install_official_hysteria_bin && systemctl restart hysteria-server.service 2>/dev/null || true
       install_official_xray_bin 1 && systemctl restart xray.service 2>/dev/null || true
-      curl -fsSL "$BUDS_RAW_URL" -o "${BUDS_BIN}.tmp" && bash -n "${BUDS_BIN}.tmp" && mv -f "${BUDS_BIN}.tmp" "$BUDS_BIN" && chmod 755 "$BUDS_BIN" && ok "buds 脚本已更新。" || rm -f "${BUDS_BIN}.tmp"
+      if brutal_is_loaded; then
+        bash <(curl -fsSL "$TCP_BRUTAL_URL") --force || true
+        apply_saved_brutal_rules
+      fi
+      update_buds_self 0 && { info "正在热重启进入新版 buds..."; sleep 1; exec "$BUDS_BIN"; }
       pause
       ;;
     *) return 0 ;;
@@ -2506,6 +2588,13 @@ BANNER
     "${hy2_p:+[UDP:${hy2_p}${hy2_h:+ Hop:${hy2_h}}]}" \
     "$(status_badge xray.service)" \
     "${r_p:+[Reality:${r_p}]}${cf_p:+[CF:${cf_p}]}"
+  if [[ "$BUDS_UPDATE_STATUS" == "available" ]]; then
+    printf "  ${C_YELLOW}${C_BOLD}★ 更新提醒 : 发现 GitHub 新版本 v%s（当前 v%s），输入 u 立即一键更新！${C_RESET}\n" "$BUDS_REMOTE_VER" "$BUDS_VERSION"
+  elif [[ "$BUDS_UPDATE_STATUS" == "latest" ]]; then
+    printf "  ${C_BOLD}脚本更新${C_RESET} : ${C_GREEN}v%s（已是 GitHub 最新版）${C_RESET} ${C_DIM}| 输入 u 可随时检测/强制拉取更新${C_RESET}\n" "$BUDS_VERSION"
+  else
+    printf "  ${C_BOLD}脚本更新${C_RESET} : v%s ${C_DIM}（暂未连上 GitHub 检测，输入 u 可手动检测更新）${C_RESET}\n" "$BUDS_VERSION"
+  fi
   hr
 
   printf "${C_BOLD}  请选择要部署的官方协议方案（支持三路共存、按需叠加）：${C_RESET}\n"
@@ -2523,6 +2612,7 @@ BANNER
   printf "   ${C_CYAN}10)${C_RESET} 查看服务实时日志\n"
   printf "   ${C_CYAN}11)${C_RESET} 升级官方内核与 buds 脚本\n"
   printf "   ${C_CYAN}12)${C_RESET} 卸载清理\n"
+  printf "    ${C_YELLOW}u)${C_RESET} ${C_YELLOW}检测并一键更新 buds 脚本（从 GitHub 自动热重启）${C_RESET}\n"
   printf "    ${C_CYAN}0)${C_RESET} 退出\n"
   hr
 }
@@ -2542,11 +2632,12 @@ main() {
 
   self_install
   probe_ip_stack 0
+  check_buds_update || true
 
   while true; do
     render_dashboard
-    read -r -p "请输入数字选项 [0-12]: " choice
-    case "$choice" in
+    read -r -p "请输入选项 [0-12 / u]: " choice
+    case "${choice,,}" in
       1)  deploy_hysteria2 ;;
       2)  deploy_vless_reality ;;
       3)  deploy_vless_cf ;;
@@ -2559,8 +2650,9 @@ main() {
       10) view_logs_menu ;;
       11) ensure_dependencies; upgrade_official_cores ;;
       12) uninstall_menu ;;
+      u)  update_buds_self 1 ;;
       0)  printf "${C_GREEN}再见！随时输入 buds 即可再次打开管理界面。${C_RESET}\n"; exit 0 ;;
-      *)  warn "无效选项，请输入 0–12 之间的数字。"; sleep 1 ;;
+      *)  warn "无效选项，请输入 0–12 或 u。"; sleep 1 ;;
     esac
   done
 }
