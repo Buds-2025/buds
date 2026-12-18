@@ -12,7 +12,7 @@
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
-BUDS_VERSION="1.3.0"
+BUDS_VERSION="1.4.0"
 BUDS_DIR="/etc/buds"
 BUDS_NODES_FILE="${BUDS_DIR}/nodes.json"
 BUDS_BRUTAL_FILE="${BUDS_DIR}/brutal-rules.json"
@@ -22,6 +22,7 @@ BUDS_REPO="Buds-2025/buds"
 BUDS_API_RAW_URL="https://api.github.com/repos/Buds-2025/buds/contents/buds.sh?ref=main"
 BUDS_RAW_URL="https://raw.githubusercontent.com/Buds-2025/buds/main/buds.sh"
 BUDS_REMOTE_VER=""
+BUDS_REMOTE_SHA=""
 BUDS_UPDATE_STATUS="unknown" # latest | available | offline | unknown
 TCP_BRUTAL_URL="https://tcp.hy2.sh/"
 BRUTALCTL_BIN="/usr/local/bin/brutalctl"
@@ -429,6 +430,34 @@ guard_nftables_conflict_with_fw() {
   fi
 }
 
+print_cloud_sg_checklist() {
+  local rules=("$@")
+  [[ "${#rules[@]}" -eq 0 ]] && return 0
+  echo ""
+  printf "  ${C_YELLOW}${C_BOLD}▶ 云服务商后台「安全组 / 云端防火墙」必检清单（极易遗漏！）：${C_RESET}\n"
+  printf "    ${C_DIM}若使用 RAKsmart / 阿里云 / 腾讯云 / 华为云 / AWS / Oracle / GCP / Vultr 等带后台白名单的云主机，\n"
+  printf "    系统内的 UFW / firewalld 无法穿透云网页控制台拦截！请确认云后台【安全组】已放行以下「进/入站」规则：${C_RESET}\n"
+  local r p proto p_min p_max note
+  for r in "${rules[@]}"; do
+    p="${r%/*}"
+    proto="${r#*/}"
+    if [[ "$p" == *:* ]]; then
+      p_min="${p%:*}"
+      p_max="${p#*:}"
+    elif [[ "$p" == *-* ]]; then
+      p_min="${p%-*}"
+      p_max="${p#*-}"
+    else
+      p_min="$p"
+      p_max="$p"
+    fi
+    note=""
+    [[ "$p" == "80" && "$proto" == "tcp" ]] && note="  ← Let's Encrypt 申请/续期证书必需，未放行必超时！"
+    printf "    • 远程IP: ${C_GREEN}0.0.0.0/0${C_RESET} | 方向: ${C_CYAN}进 (Inbound)${C_RESET} | 协议: ${C_YELLOW}%-3s${C_RESET} | 端口: ${C_GREEN}%s ~ %s${C_RESET}%s\n" \
+      "${proto^^}" "$p_min" "$p_max" "$note"
+  done
+}
+
 open_firewall_ports() {
   local rules=("$@")
   local fw
@@ -482,7 +511,7 @@ open_firewall_ports() {
       enable_system_firewall "${rules[@]}"
     fi
   fi
-  warn "提示：若使用阿里云/腾讯云/AWS/Oracle/GCP 等带「云端安全组」的 VPS，请务必也在云厂商后台放行对应端口！"
+  print_cloud_sg_checklist "${rules[@]}"
 }
 
 enable_system_firewall() {
@@ -869,6 +898,52 @@ PY
 }
 
 # ------------------------------ Module 1: Hysteria 2 --------------------------
+verify_hy2_startup() {
+  local max_wait="${1:-22}"
+  local stop_on_acme_fail="${2:-1}"
+  local cursor=""
+  cursor="$(journalctl -u hysteria-server.service -n 1 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p' || true)"
+
+  systemctl enable hysteria-server.service >/dev/null 2>&1 || true
+  systemctl restart hysteria-server.service
+
+  info "正在等待 Hysteria 2 加载证书并启动 UDP 监听（首次申请 ACME 证书约需 5~15 秒）..."
+  local elapsed=0 logs="" act="" sub=""
+  while (( elapsed < max_wait )); do
+    sleep 1
+    elapsed=$((elapsed + 1))
+    act="$(systemctl show -p ActiveState --value hysteria-server.service 2>/dev/null || true)"
+    sub="$(systemctl show -p SubState --value hysteria-server.service 2>/dev/null || true)"
+    if [[ -n "$cursor" ]]; then
+      logs="$(journalctl -u hysteria-server.service --after-cursor="$cursor" --no-pager 2>/dev/null || true)"
+    else
+      logs="$(journalctl -u hysteria-server.service -n 60 --no-pager 2>/dev/null || true)"
+    fi
+
+    if [[ "$act" == "active" ]] && grep -q "server up and running" <<<"$logs"; then
+      return 0
+    fi
+
+    if grep -qE "challenge failed|could not get certificate|FATAL|failed to load server config|address already in use" <<<"$logs"; then
+      if [[ "$stop_on_acme_fail" == "1" ]] && grep -qE "challenge failed|could not get certificate|rateLimited" <<<"$logs"; then
+        systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+        warn "已自动暂停 hysteria-server 的后台 5 秒循环重启，防止连续失败触发 Let's Encrypt 域名限流封禁（HTTP 429 rateLimited）！"
+      fi
+      return 1
+    fi
+
+    if [[ "$act" == "failed" || "$act" == "inactive" || "$sub" == "auto-restart" ]]; then
+      if [[ "$stop_on_acme_fail" == "1" ]] && grep -q "^acme:" "$HY2_CONF" 2>/dev/null; then
+        systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+        warn "已自动暂停 hysteria-server 的后台 5 秒循环重启，防止连续失败触发 Let's Encrypt 域名限流封禁！"
+      fi
+      return 1
+    fi
+  done
+
+  systemctl is-active --quiet hysteria-server.service
+}
+
 deploy_hysteria2() {
   title "部署方案 1：官方原版 Hysteria 2（自动网络栈探测 + BBR/fq/16MB 缓冲）"
   ensure_dependencies
@@ -1145,19 +1220,6 @@ PY
     clear_hy2_porthopping
   fi
 
-  systemctl enable --now hysteria-server.service >/dev/null 2>&1 || true
-  systemctl restart hysteria-server.service
-  sleep 2
-
-  if systemctl is-active --quiet hysteria-server.service; then
-    ok "Hysteria 2 服务已启动运行！（出站模式: mode=${HY2_DIRECT_MODE}，伪装/混淆: ${obfs_type}）"
-  else
-    err "Hysteria 2 启动异常，最近日志如下："
-    journalctl -u hysteria-server.service -n 20 --no-pager
-    pause
-    return 1
-  fi
-
   local insecure="false"
   [[ "$tls_mode" == "selfsigned" ]] && insecure="true"
 
@@ -1179,6 +1241,79 @@ print(json.dumps({
 PY
   )"
   node_set "hy2" "$json_payload"
+
+  while true; do
+    if verify_hy2_startup 22 1; then
+      ok "Hysteria 2 服务已成功加载证书并启动运行！（出站模式: mode=${HY2_DIRECT_MODE}，伪装/混淆: ${obfs_type}）"
+      break
+    fi
+
+    err "Hysteria 2 启动异常！最近原始日志如下："
+    journalctl -u hysteria-server.service -n 15 --no-pager 2>/dev/null || true
+    analyze_service_errors "hysteria-server.service"
+
+    echo ""
+    hr
+    printf "${C_BOLD}请选择下一步恢复操作：${C_RESET}\n"
+    printf "  ${C_CYAN}1)${C_RESET} 我已按上方提示处理好（如已在云厂商后台安全组放行 TCP 80 与 UDP 端口），立即重试启动 [推荐]\n"
+    if [[ "$tls_mode" == "acme" ]]; then
+      printf "  ${C_CYAN}2)${C_RESET} ${C_YELLOW}暂无法开放 80 端口 / 处于限流冷却期：一键切换为 10 年 ECDSA 自签证书并立即启动（无需 80 端口）${C_RESET}\n"
+    fi
+    printf "  ${C_CYAN}0)${C_RESET} 暂保持停止状态并返回主菜单（节点配置已保存，稍后可在主菜单 11 诊断或一键启动）\n"
+    local rec_ans
+    read -r -p "请选择 [默认 1]: " rec_ans
+    rec_ans="${rec_ans:-1}"
+    if [[ "$rec_ans" == "1" ]]; then
+      continue
+    elif [[ "$rec_ans" == "2" && "$tls_mode" == "acme" ]]; then
+      tls_mode="selfsigned"
+      insecure="true"
+      sni="www.bing.com"
+      [[ -n "$primary_ip" ]] && domain="$primary_ip"
+      openssl ecparam -name prime256v1 -genkey -noout -out "${HY2_CONF_DIR}/server.key"
+      openssl req -new -x509 -sha256 -days 3650 \
+        -key "${HY2_CONF_DIR}/server.key" \
+        -out "${HY2_CONF_DIR}/server.crt" \
+        -subj "/CN=${sni}" \
+        -addext "subjectAltName=DNS:${sni}"
+      chown hysteria:hysteria "${HY2_CONF_DIR}/server.key" "${HY2_CONF_DIR}/server.crt"
+      chmod 600 "${HY2_CONF_DIR}/server.key"
+      chmod 644 "${HY2_CONF_DIR}/server.crt"
+      python3 - "$HY2_CONF" "${HY2_CONF_DIR}/server.crt" "${HY2_CONF_DIR}/server.key" <<'PY'
+import re, sys
+p, crt, key = sys.argv[1:4]
+txt = open(p, "r", encoding="utf-8").read()
+tls_txt = f"tls:\n  cert: {crt}\n  key: {key}\n"
+txt = re.sub(r'(?m)^acme:\s*\n(?:[ \t]+.*\n)*', tls_txt, txt)
+open(p, "w", encoding="utf-8").write(txt)
+PY
+      chown hysteria:hysteria "$HY2_CONF"
+      chmod 600 "$HY2_CONF"
+      json_payload="$(python3 - "$domain" "$port" "$hop_range" "$pw" "$obfs_type" "$obfs_pw" "$sni" "$tls_mode" "$insecure" "$ech_config_list" <<'PY'
+import json, sys
+print(json.dumps({
+  "server": sys.argv[1],
+  "port": int(sys.argv[2]),
+  "hop_range": sys.argv[3],
+  "password": sys.argv[4],
+  "obfs_type": sys.argv[5],
+  "obfs_password": sys.argv[6],
+  "sni": sys.argv[7],
+  "tls_mode": sys.argv[8],
+  "insecure": (sys.argv[9] == "true"),
+  "ech": sys.argv[10]
+}))
+PY
+      )"
+      node_set "hy2" "$json_payload"
+      ok "已切换为 10 年期 ECDSA 自签证书配置，正在重新启动 Hysteria 2..."
+      continue
+    else
+      warn "已保留当前 Hysteria 2 配置（服务已暂停以防限流）。后台放行端口后可在主菜单选 11 -> 6 启动服务。"
+      pause
+      return 1
+    fi
+  done
 
   echo ""
   print_hy2_client_info
@@ -1355,6 +1490,7 @@ PY
   else
     err "Xray 启动失败，最近日志："
     journalctl -u xray.service -n 20 --no-pager
+    analyze_service_errors "xray.service"
     pause
     return 1
   fi
@@ -1600,6 +1736,7 @@ PY
   else
     err "Xray 启动失败，最近日志："
     journalctl -u xray.service -n 20 --no-pager
+    analyze_service_errors "xray.service"
     pause
     return 1
   fi
@@ -2153,17 +2290,23 @@ PY
   chown hysteria:hysteria "$HY2_CONF"
   chmod 600 "$HY2_CONF"
 
+  local was_active=0
+  systemctl is-active --quiet hysteria-server.service 2>/dev/null && was_active=1
+
   info "正在重启 Hysteria 2 并校验服务状态..."
-  systemctl restart hysteria-server.service
-  sleep 2
-  if ! systemctl is-active --quiet hysteria-server.service; then
+  if ! verify_hy2_startup 22 1; then
     err "Hysteria 2 启动失败，最近日志如下（正在自动回滚原配置）："
-    journalctl -u hysteria-server.service -n 15 --no-pager
+    journalctl -u hysteria-server.service -n 15 --no-pager 2>/dev/null || true
+    analyze_service_errors "hysteria-server.service"
     if [[ -f "$bak" ]]; then
       cp -a "$bak" "$HY2_CONF"
       chown hysteria:hysteria "$HY2_CONF"
       chmod 600 "$HY2_CONF"
-      systemctl restart hysteria-server.service >/dev/null 2>&1 || true
+      if (( was_active == 1 )); then
+        systemctl restart hysteria-server.service >/dev/null 2>&1 || true
+      else
+        systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+      fi
       warn "已回滚并恢复旧的 Hysteria 2 配置。"
     fi
     return 1
@@ -2255,11 +2398,13 @@ PY
     printf "  ${C_CYAN}4)${C_RESET} 切换伪装 / 混淆模式（纯 HTTP/3 / Salamander / Gecko）与 ECH 开关\n"
     printf "  ${C_CYAN}5)${C_RESET} 切换服务端拥塞保护模式（温和 BBR 防 QoS ↔ 允许客户端 Brutal）\n"
     printf "  ${C_CYAN}6)${C_RESET} 修改伪装反代目标网址（masquerade）\n"
-    printf "  ${C_CYAN}7)${C_RESET} 重启 Hysteria 2 服务并查看最新分享链接 / 导出 Clash\n"
+    printf "  ${C_CYAN}7)${C_RESET} 切换 TLS 证书模式（ACME 自动域名证书 ↔ 10 年 ECDSA 自签证书）\n"
+    printf "  ${C_CYAN}8)${C_RESET} ${C_YELLOW}查看 Hysteria 2 运行日志与智能错误诊断${C_RESET}\n"
+    printf "  ${C_CYAN}9)${C_RESET} 启动 / 重启 Hysteria 2 服务并查看最新分享链接 / 导出 Clash\n"
     printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n"
     hr
     local mc
-    read -r -p "请选择 [0-7]: " mc
+    read -r -p "请选择 [0-9]: " mc
     case "$mc" in
       1)
         echo ""
@@ -2547,16 +2692,92 @@ PY
         pause
         ;;
       7)
-        systemctl restart hysteria-server.service
-        sleep 1
-        if systemctl is-active --quiet hysteria-server.service; then
-          ok "Hysteria 2 已重启运行。"
-        else
-          err "Hysteria 2 启动异常，请检查日志。"
-        fi
         echo ""
-        print_hy2_client_info
-        prompt_optional_clash
+        printf "${C_BOLD}【切换 Hysteria 2 TLS 证书模式】${C_RESET}\n"
+        printf "  ${C_DIM}当前模式: %s | 当前地址: %s${C_RESET}\n" "$tls_m" "$srv"
+        printf "  ${C_CYAN}1)${C_RESET} 使用域名 + ACME 自动申请 Let's Encrypt 正规证书（需云后台安全组放行 TCP 80 且关闭 CF 小云朵）\n"
+        printf "  ${C_CYAN}2)${C_RESET} 使用 10 年期 ECDSA 自签证书（无需域名与 80 端口，适合 80 被封或处于 ACME 限流冷却期）\n"
+        printf "  ${C_CYAN}0)${C_RESET} 取消返回\n"
+        local tc_ans
+        read -r -p "请选择 [0-2]: " tc_ans
+        if [[ "$tc_ans" == "1" ]]; then
+          local new_dom new_email
+          while true; do
+            read -r -p "请输入已解析到本机 IP 的域名（关闭 CF 小云朵）: " new_dom
+            new_dom="$(printf '%s' "$new_dom" | tr -d '[:space:]')"
+            [[ -n "$new_dom" && "$new_dom" == *.* ]] && break
+            err "请输入有效域名。"
+          done
+          read -r -p "请输入证书通知邮箱 [默认 admin@${new_dom}]: " new_email
+          new_email="${new_email:-admin@${new_dom}}"
+          open_firewall_ports "80/tcp"
+          local upd_json
+          upd_json="$(python3 - "$st_json" "$new_dom" "$new_email" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+s["tls_mode"] = "acme"
+s["server"] = sys.argv[2]
+s["sni"] = sys.argv[2]
+s["email"] = sys.argv[3]
+s["insecure"] = False
+print(json.dumps(s, ensure_ascii=False))
+PY
+          )"
+          if hy2_apply_state_json "$upd_json"; then
+            echo ""
+            print_hy2_client_info
+            prompt_optional_clash
+          fi
+        elif [[ "$tc_ans" == "2" ]]; then
+          local new_sni pip_now
+          pip_now="$(server_primary_ip)"
+          read -r -p "请输入自签证书伪装 SNI [默认 www.bing.com]: " new_sni
+          new_sni="${new_sni:-www.bing.com}"
+          openssl ecparam -name prime256v1 -genkey -noout -out "${HY2_CONF_DIR}/server.key"
+          openssl req -new -x509 -sha256 -days 3650 \
+            -key "${HY2_CONF_DIR}/server.key" \
+            -out "${HY2_CONF_DIR}/server.crt" \
+            -subj "/CN=${new_sni}" \
+            -addext "subjectAltName=DNS:${new_sni}"
+          chown hysteria:hysteria "${HY2_CONF_DIR}/server.key" "${HY2_CONF_DIR}/server.crt"
+          chmod 600 "${HY2_CONF_DIR}/server.key"
+          chmod 644 "${HY2_CONF_DIR}/server.crt"
+          local upd_json
+          upd_json="$(python3 - "$st_json" "${pip_now:-$srv}" "$new_sni" "${HY2_CONF_DIR}/server.crt" "${HY2_CONF_DIR}/server.key" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+s["tls_mode"] = "selfsigned"
+s["server"] = sys.argv[2]
+s["sni"] = sys.argv[3]
+s["cert"] = sys.argv[4]
+s["key"] = sys.argv[5]
+s["insecure"] = True
+print(json.dumps(s, ensure_ascii=False))
+PY
+          )"
+          if hy2_apply_state_json "$upd_json"; then
+            echo ""
+            print_hy2_client_info
+            prompt_optional_clash
+          fi
+        fi
+        pause
+        ;;
+      8)
+        show_service_logs_with_diagnosis "hysteria-server.service" "Hysteria 2" 50
+        pause
+        ;;
+      9)
+        if verify_hy2_startup 22 1; then
+          ok "Hysteria 2 已正常运行！"
+          echo ""
+          print_hy2_client_info
+          prompt_optional_clash
+        else
+          err "Hysteria 2 启动异常："
+          journalctl -u hysteria-server.service -n 15 --no-pager 2>/dev/null || true
+          analyze_service_errors "hysteria-server.service"
+        fi
         pause
         ;;
       0) return 0 ;;
@@ -2580,6 +2801,7 @@ xray_apply_and_restart() {
   if ! systemctl is-active --quiet xray.service; then
     err "Xray 启动失败，正在自动回滚原配置："
     journalctl -u xray.service -n 15 --no-pager
+    analyze_service_errors "xray.service"
     if [[ -f "$bak" ]]; then
       cp -a "$bak" "$XRAY_CONF"
       chown xray:xray "$XRAY_CONF"
@@ -2666,11 +2888,12 @@ PY
     printf "  ${C_CYAN}2)${C_RESET} 修改 UUID（手动输入或一键随机生成）\n"
     printf "  ${C_CYAN}3)${C_RESET} 更换 Reality 伪装目标站点（SNI，支持自动测速选优）\n"
     printf "  ${C_CYAN}4)${C_RESET} 重置 ShortId 或重新生成 X25519 密钥对（PrivateKey / PublicKey）\n"
-    printf "  ${C_CYAN}5)${C_RESET} 重启 Xray 服务并查看最新分享链接 / 导出 Clash\n"
+    printf "  ${C_CYAN}5)${C_RESET} ${C_YELLOW}查看 Xray 运行日志与智能错误诊断${C_RESET}\n"
+    printf "  ${C_CYAN}6)${C_RESET} 启动 / 重启 Xray 服务并查看最新分享链接 / 导出 Clash\n"
     printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n"
     hr
     local rc
-    read -r -p "请选择 [0-5]: " rc
+    read -r -p "请选择 [0-6]: " rc
     case "$rc" in
       1)
         echo ""
@@ -2868,12 +3091,21 @@ PY
         pause
         ;;
       5)
+        show_service_logs_with_diagnosis "xray.service" "Xray-core" 50
+        pause
+        ;;
+      6)
         systemctl restart xray.service
         sleep 1
-        systemctl is-active --quiet xray.service && ok "Xray 服务已重启运行。" || err "Xray 启动异常，请检查日志。"
-        echo ""
-        print_reality_client_info
-        prompt_optional_clash
+        if systemctl is-active --quiet xray.service; then
+          ok "Xray 服务已重启运行。"
+          echo ""
+          print_reality_client_info
+          prompt_optional_clash
+        else
+          err "Xray 启动异常："
+          analyze_service_errors "xray.service"
+        fi
         pause
         ;;
       0) return 0 ;;
@@ -2948,11 +3180,12 @@ PY
     printf "  ${C_CYAN}2)${C_RESET} 修改 UUID（手动输入或一键随机生成）\n"
     printf "  ${C_CYAN}3)${C_RESET} 修改传输路径 Path（如 /ws-xxxx）\n"
     printf "  ${C_CYAN}4)${C_RESET} 切换传输协议（WebSocket ↔ XHTTP）\n"
-    printf "  ${C_CYAN}5)${C_RESET} 重启 Xray 服务并查看最新分享链接 / 导出 Clash\n"
+    printf "  ${C_CYAN}5)${C_RESET} ${C_YELLOW}查看 Xray 运行日志与智能错误诊断${C_RESET}\n"
+    printf "  ${C_CYAN}6)${C_RESET} 启动 / 重启 Xray 服务并查看最新分享链接 / 导出 Clash\n"
     printf "  ${C_CYAN}0)${C_RESET} 返回上一级\n"
     hr
     local cc
-    read -r -p "请选择 [0-5]: " cc
+    read -r -p "请选择 [0-6]: " cc
     case "$cc" in
       1)
         echo ""
@@ -3122,12 +3355,21 @@ PY
         pause
         ;;
       5)
+        show_service_logs_with_diagnosis "xray.service" "Xray-core" 50
+        pause
+        ;;
+      6)
         systemctl restart xray.service
         sleep 1
-        systemctl is-active --quiet xray.service && ok "Xray 服务已重启运行。" || err "Xray 启动异常，请检查日志。"
-        echo ""
-        print_cf_client_info
-        prompt_optional_clash
+        if systemctl is-active --quiet xray.service; then
+          ok "Xray 服务已重启运行。"
+          echo ""
+          print_cf_client_info
+          prompt_optional_clash
+        else
+          err "Xray 启动异常："
+          analyze_service_errors "xray.service"
+        fi
         pause
         ;;
       0) return 0 ;;
@@ -3147,41 +3389,43 @@ maintain_nodes_menu() {
       local hj hp hh
       hj="$(hy2_read_live_json)"
       read -r hp hh < <(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(s.get("port","-"), s.get("hop_range") or "无跳跃")' "$hj")
-      hy2_tag="${C_GREEN}[UDP:${hp} | 跳跃:${hh}]${C_RESET}"
+      hy2_tag="$(status_badge hysteria-server.service) ${C_GREEN}[UDP:${hp} | 跳跃:${hh}]${C_RESET}"
     fi
     if xray_read_reality_json >/dev/null 2>&1; then
       local rj rp rsni
       rj="$(xray_read_reality_json)"
       read -r rp rsni < <(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(s.get("port","-"), s.get("sni","-"))' "$rj")
-      r_tag="${C_GREEN}[TCP:${rp} | ${rsni}]${C_RESET}"
+      r_tag="$(status_badge xray.service) ${C_GREEN}[TCP:${rp} | ${rsni}]${C_RESET}"
     fi
     if xray_read_cf_json >/dev/null 2>&1; then
       local cj cp ctr cdom
       cj="$(xray_read_cf_json)"
       read -r cp ctr cdom < <(python3 -c 'import json,sys; s=json.loads(sys.argv[1]); print(s.get("port","-"), s.get("transport","ws").upper(), s.get("domain","-"))' "$cj")
-      cf_tag="${C_GREEN}[TCP:${cp} | ${ctr} | ${cdom}]${C_RESET}"
+      cf_tag="$(status_badge xray.service) ${C_GREEN}[TCP:${cp} | ${ctr} | ${cdom}]${C_RESET}"
     fi
 
     clear 2>/dev/null || true
     title "节点手动维护与参数修改（原地修改，无需推倒重装）"
-    printf "  ${C_DIM}说明：可单独修改已部署节点的端口、端口跳跃、密码、UUID、伪装/ECH、防 QoS 等。\n"
+    printf "  ${C_DIM}说明：可单独修改已部署节点的端口、端口跳跃、密码、UUID、伪装/ECH、证书模式、防 QoS 等。\n"
     printf "       每次修改均带自动配置校验、失败回滚保护、防火墙引导与最新分享链接输出。${C_RESET}\n"
     hr
     printf "  ${C_CYAN}1)${C_RESET} 维护 Hysteria 2 节点         %b\n" "$hy2_tag"
     printf "  ${C_CYAN}2)${C_RESET} 维护 VLESS + Reality 节点    %b\n" "$r_tag"
     printf "  ${C_CYAN}3)${C_RESET} 维护 VLESS + CF CDN 节点     %b\n" "$cf_tag"
     printf "  ${C_CYAN}4)${C_RESET} 重新同步并导出 Clash Verge (Mihomo) 订阅配置\n"
+    printf "  ${C_CYAN}5)${C_RESET} ${C_YELLOW}服务日志查看、智能错误诊断与排障指南${C_RESET}\n"
     printf "  ${C_CYAN}0)${C_RESET} 返回主菜单\n"
     hr
     local choice
-    read -r -p "请选择 [0-4]: " choice
+    read -r -p "请选择 [0-5]: " choice
     case "$choice" in
       1) maintain_hysteria2_menu ;;
       2) maintain_reality_menu ;;
       3) maintain_cf_menu ;;
       4) generate_clash_verge_yaml 1 ;;
+      5) view_logs_menu ;;
       0) return 0 ;;
-      *) warn "无效选项，请输入 0–4。"; sleep 1 ;;
+      *) warn "无效选项，请输入 0–5。"; sleep 1 ;;
     esac
   done
 }
@@ -3576,17 +3820,24 @@ PY
 
 # ------------------------------ Ops & Diagnostics -----------------------------
 check_firewall_and_ports_menu() {
-  title "端口监听与防火墙放行检测"
-  printf "${C_BOLD}1) 当前代理端口监听状态：${C_RESET}\n"
-  ss -tulnp 2>/dev/null | grep -E 'hysteria|xray' || echo "  (当前未检测到 hysteria / xray 监听)"
+  title "端口监听、系统防火墙与云安全组放行检测"
+  printf "${C_BOLD}1) 当前代理入站端口监听状态：${C_RESET}\n"
+  local hy2_lp
+  hy2_lp="$(node_get hy2 port)"
+  {
+    [[ -n "$hy2_lp" ]] && ss -ulnp 2>/dev/null | grep "hysteria" | grep -E ":${hy2_lp}[[:space:]]" || ss -ulnp 2>/dev/null | grep "hysteria" | head -n 3
+    ss -tlnp 2>/dev/null | grep -E 'hysteria|xray'
+  } | sed 's/^/  /' | grep . || echo "  (当前未检测到 hysteria / xray 正在监听，若服务未启动请按 11 查看日志诊断)"
 
   echo ""
-  printf "${C_BOLD}2) UDP 端口跳跃规则（nftables）：${C_RESET}\n"
+  printf "${C_BOLD}2) UDP 端口跳跃规则与命中包计数（nftables）：${C_RESET}\n"
   nft list table inet buds_hy2_porthopping 2>/dev/null || echo "  (未配置 buds 端口跳跃规则)"
 
   echo ""
-  printf "${C_BOLD}3) 防火墙状态与已部署节点端口放行检查：${C_RESET}\n"
-  printf "  当前防火墙后端: ${C_CYAN}%s${C_RESET} | SSH 端口: ${C_CYAN}%s/tcp${C_RESET}\n" "$(detect_firewall_backend)" "$SSH_PORT"
+  printf "${C_BOLD}3) 本机防火墙状态与已部署节点端口放行检查：${C_RESET}\n"
+  local fw
+  fw="$(detect_firewall_backend)"
+  printf "  当前系统防火墙后端: ${C_CYAN}%s${C_RESET} | SSH 端口: ${C_CYAN}%s/tcp${C_RESET}\n" "$fw" "$SSH_PORT"
   local rules=()
   if [[ -f "$BUDS_NODES_FILE" ]]; then
     while IFS= read -r r; do
@@ -3616,8 +3867,15 @@ PY
       printf "  • %-16s -> " "$r"
       check_port_firewall "${r#*/}" "${r%/*}" || true
     done
+    if [[ "$fw" == "ufw" ]] && command -v iptables >/dev/null 2>&1; then
+      echo ""
+      printf "${C_BOLD}4) 网卡入站流量命中统计（iptables ufw-user-input）：${C_RESET}\n"
+      iptables -L ufw-user-input -n -v 2>/dev/null | sed 's/^/  /' || true
+      printf "  ${C_DIM}提示：若上方对应端口 pkts 长期为 0（外部访问或申请证书时仍为 0），说明流量在到达本机网卡前已被【云服务商后台安全组】拦截！${C_RESET}\n"
+    fi
+    print_cloud_sg_checklist "${rules[@]}"
     echo ""
-    read -r -p "是否一键放行上述所有节点端口（或开启防火墙）？[y/N]: " a
+    read -r -p "是否在本机系统防火墙中一键放行上述所有节点端口？[y/N]: " a
     [[ "${a,,}" == "y" ]] && open_firewall_ports "${rules[@]}"
   else
     echo "  (尚无 buds 管理的节点记录)"
@@ -3625,21 +3883,585 @@ PY
   pause
 }
 
-view_logs_menu() {
-  title "查看服务运行日志"
-  printf "  ${C_CYAN}1)${C_RESET} 查看 Hysteria 2 最近 40 条日志\n"
-  printf "  ${C_CYAN}2)${C_RESET} 查看 Xray-core 最近 40 条日志\n"
-  printf "  ${C_CYAN}3)${C_RESET} 实时跟踪 Hysteria 2 日志（Ctrl+C 退出）\n"
-  printf "  ${C_CYAN}4)${C_RESET} 实时跟踪 Xray-core 日志（Ctrl+C 退出）\n"
-  printf "  ${C_CYAN}0)${C_RESET} 返回主菜单\n"
-  read -r -p "请选择: " lc
-  case "$lc" in
-    1) journalctl -u hysteria-server.service -n 40 --no-pager; pause ;;
-    2) journalctl -u xray.service -n 40 --no-pager; pause ;;
-    3) journalctl -u hysteria-server.service -f ;;
-    4) journalctl -u xray.service -f ;;
+analyze_service_errors() {
+  local svc="${1:-hysteria-server.service}"
+  local fw
+  fw="$(detect_firewall_backend)"
+  python3 - "$svc" "${SERVER_IPV4:-}" "${SERVER_IPV6:-}" "$BUDS_NODES_FILE" "$HY2_CONF" "$XRAY_CONF" "$XRAY_BIN" "$fw" "$SSH_PORT" <<'PY'
+import datetime, json, os, re, socket, subprocess, sys
+
+svc, vps_v4, vps_v6, nodes_path, hy2_conf, xray_conf, xray_bin, fw_backend, ssh_port = sys.argv[1:10]
+is_hy2 = ("hysteria" in svc)
+svc_label = "Hysteria 2 (hysteria-server)" if is_hy2 else "Xray-core (xray)"
+
+C_RESET = "\033[0m"
+C_BOLD = "\033[1m"
+C_DIM = "\033[2m"
+C_RED = "\033[38;5;203m"
+C_GREEN = "\033[38;5;84m"
+C_YELLOW = "\033[38;5;221m"
+C_CYAN = "\033[38;5;87m"
+
+def run_cmd(cmd):
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=6)
+        return r.stdout or ""
+    except Exception:
+        return ""
+
+nodes = {}
+if os.path.exists(nodes_path):
+    try:
+        with open(nodes_path, "r", encoding="utf-8") as f:
+            nodes = json.load(f) or {}
+    except Exception:
+        nodes = {}
+
+unit_path = f"/etc/systemd/system/{svc}"
+if not os.path.exists(unit_path):
+    print(f"  {C_DIM}• {svc_label} 尚未安装，无需分析日志。{C_RESET}")
+    sys.exit(0)
+
+props_raw = run_cmd(["systemctl", "show", svc, "-p", "ActiveState,SubState,Result,ExecMainStatus,NRestarts"])
+props = {}
+for line in props_raw.splitlines():
+    if "=" in line:
+        k, v = line.split("=", 1)
+        props[k.strip()] = v.strip()
+
+active_state = props.get("ActiveState", "unknown")
+sub_state = props.get("SubState", "unknown")
+n_restarts = int(props.get("NRestarts", "0") or 0)
+
+raw_log = run_cmd(["journalctl", "-u", svc, "-n", "5000", "--no-pager"])
+log_lines = raw_log.splitlines()
+
+# Narrow log scope if service is currently healthy (active & running) so resolved past failures don't false-alarm
+analysis_lines = log_lines
+if active_state == "active":
+    last_start_idx = -1
+    for i, ln in enumerate(log_lines):
+        if "Started " in ln and ("Hysteria" in ln or "Xray" in ln or svc in ln):
+            last_start_idx = i
+    if last_start_idx >= 0:
+        since_start = log_lines[last_start_idx:]
+        if not is_hy2 or any("server up and running" in x for x in since_start):
+            analysis_lines = since_start
+
+analysis_text = "\n".join(analysis_lines)
+ss_out = run_cmd(["ss", "-tulnp"])
+ufw_out = run_cmd(["ufw", "status"]) if fw_backend == "ufw" else ""
+fw_ports_out = run_cmd(["firewall-cmd", "--list-ports"]) if fw_backend == "firewalld" else ""
+ipt_ufw = run_cmd(["iptables", "-L", "ufw-user-input", "-n", "-v"]) if fw_backend == "ufw" else ""
+
+def local_fw_allows(port_spec, proto):
+    if fw_backend == "none":
+        return True
+    if fw_backend == "ufw":
+        pat = rf"(?m)^{re.escape(str(port_spec))}/{re.escape(proto)}\s+ALLOW"
+        return bool(re.search(pat, ufw_out))
+    if fw_backend == "firewalld":
+        spec = f"{str(port_spec).replace(':', '-')}/{proto}"
+        return spec in fw_ports_out.split()
+    return True
+
+def resolve_domain(dom):
+    v4s, v6s = set(), set()
+    if not dom or all(c.isdigit() or c in ".:" for c in dom):
+        return sorted(v4s), sorted(v6s)
+    try:
+        for res in socket.getaddrinfo(dom, None):
+            ip = res[4][0]
+            if ":" in ip:
+                v6s.add(ip)
+            else:
+                v4s.add(ip)
+    except Exception:
+        pass
+    return sorted(v4s), sorted(v6s)
+
+def is_cf_like_ip(ip):
+    return ip.startswith(("104.16.", "104.17.", "104.18.", "104.19.", "104.20.", "104.21.", "104.22.", "104.24.",
+                          "104.25.", "104.26.", "104.27.", "172.64.", "172.65.", "172.66.", "172.67.", "162.159.",
+                          "188.114.", "198.41."))
+
+# Extract key error lines (deduplicated by error category so restart spam doesn't hide initial root cause)
+key_err_lines = []
+seen_sigs = set()
+for ln in analysis_lines:
+    if "[Warning] core: Xray " in ln and " started" in ln:
+        continue
+    if any(k in ln for k in ("ERROR", "FATAL", "Failed to start", "challenge failed", "address already in use", "permission denied", "[Error]", "[Warning]")):
+        sig = re.sub(r'\b\d+\b|https?://\S+|"order":\s*"[^"]+"|acme-challenge/[A-Za-z0-9_-]+', '#', ln)
+        sig = sig[-120:]
+        if sig not in seen_sigs:
+            seen_sigs.add(sig)
+            key_err_lines.append(ln.strip())
+
+print(f"\n{C_CYAN}{C_BOLD}▸ [{svc_label}] 智能日志诊断与解决方案引导{C_RESET}")
+print(f"{C_DIM}──────────────────────────────────────────────────────────────────────{C_RESET}")
+state_desc = f"{active_state} ({sub_state})"
+if active_state == "active":
+    print(f"  当前运行状态 : {C_GREEN}● 正常运行 ({state_desc}){C_RESET}")
+elif active_state == "activating":
+    print(f"  当前运行状态 : {C_RED}● 异常循环重启中 ({state_desc}，累计自动重试 {n_restarts} 次){C_RESET}")
+else:
+    print(f"  当前运行状态 : {C_RED}● 未运行 / 启动失败 ({state_desc}){C_RESET}")
+
+if key_err_lines:
+    hdr_txt = "【运行期连接告警记录（非致命，进程仍正常在线）】" if active_state == "active" else "【自动提取的关键错误记录（已过滤重复刷屏）】"
+    print(f"\n  {C_BOLD}{hdr_txt}{C_RESET}")
+    show_errs = key_err_lines[:2] + ([key_err_lines[-1]] if len(key_err_lines) > 2 else [])
+    for idx, el in enumerate(show_errs, 1):
+        if active_state == "active":
+            tag = f"告警 {idx}"
+        else:
+            tag = "首次根因" if (idx == 1 and len(show_errs) > 1) else ("最新报错" if idx == len(show_errs) and len(show_errs) > 1 else "关键错误")
+        short_el = el if len(el) <= 190 else (el[:187] + "...")
+        tag_col = C_YELLOW if active_state == "active" else C_RED
+        print(f"    {tag_col}[{tag}]{C_RESET} {C_DIM}{short_el}{C_RESET}")
+
+findings = []
+
+if is_hy2:
+    hy2 = nodes.get("hy2", {})
+    hy2_port = hy2.get("port", 443)
+    hy2_hop = hy2.get("hop_range", "")
+    hy2_dom = hy2.get("server", "")
+    hy2_tls = hy2.get("tls_mode", "acme")
+    if not hy2_dom and os.path.exists(hy2_conf):
+        txt_c = open(hy2_conf, "r", encoding="utf-8", errors="ignore").read()
+        dm = re.search(r'(?m)^\s*-\s*([A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*$', txt_c)
+        if dm:
+            hy2_dom = dm.group(1)
+
+    # 1. ACME Timeout / Connection firewall
+    if ("Timeout during connect" in analysis_text or "urn:ietf:params:acme:error:connection" in analysis_text
+            or ("challenge failed" in analysis_text and "connection" in analysis_text)):
+        fw80_ok = local_fw_allows("80", "tcp")
+        if fw80_ok:
+            cause = (f"Let's Encrypt 证书服务器从公网访问本机 TCP 80 端口超时！\n"
+                     f"      检测到本机系统防火墙 ({fw_backend}) 已放行 80/tcp，说明流量在到达网卡前就被拦截——\n"
+                     f"      {C_YELLOW}99% 是云服务商网页后台的【安全组 / 云防火墙】（如 RAKsmart/阿里云/腾讯云/AWS/Oracle 等白名单）未放行入站端口！{C_RESET}")
+        else:
+            cause = (f"Let's Encrypt 证书服务器从公网访问本机 TCP 80 端口超时！\n"
+                     f"      检测到本机防火墙 ({fw_backend}) 尚未放行 80/tcp（同时请检查云服务商后台安全组）。")
+        sg_lines = [
+            f"      1) 登录云厂商网页后台 -> 找到本实例的【安全组 / 防火墙】，添加「{C_CYAN}进 / 入站 (Inbound){C_RESET}」允许规则（远程IP 0.0.0.0/0）：",
+            f"         • 协议 {C_YELLOW}TCP{C_RESET} | 端口 {C_GREEN}80 ~ 80{C_RESET}           （ACME 证书申请与自动续期必需）",
+            f"         • 协议 {C_YELLOW}UDP{C_RESET} | 端口 {C_GREEN}{hy2_port} ~ {hy2_port}{C_RESET}       （Hysteria 2 主连接端口）",
+        ]
+        if hy2_hop and "-" in hy2_hop:
+            hs, he = hy2_hop.split("-", 1)
+            sg_lines.append(f"         • 协议 {C_YELLOW}UDP{C_RESET} | 端口 {C_GREEN}{hs} ~ {he}{C_RESET}   （Hysteria 2 端口跳跃段）")
+        if not fw80_ok:
+            sg_lines.append("      2) 在 buds 主菜单选 8) 一键放行本机系统防火墙端口；")
+        sg_lines.append("      3) 若服务正循环重启，请先暂停服务防止触发限流，后台安全组保存生效后再启动服务；")
+        sg_lines.append("      4) 若该机房/NAT 永久封禁 80 端口，可在「主菜单 4 -> 1 -> 7」一键切换为【10 年自签证书】（无需 80 端口，立即可用）。")
+        findings.append(("ACME 证书验证连接超时（80 端口被云端安全组或防火墙拦截）", cause, "\n".join(sg_lines)))
+
+    # 2. ACME Rate Limited (HTTP 429)
+    if "rateLimited" in analysis_text or "too many failed authorizations" in analysis_text or "HTTP 429" in analysis_text:
+        retry_matches = re.findall(r'retry after (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC', analysis_text)
+        wait_tip = "Let's Encrypt 临时冷却窗口（通常每约 12~60 分钟自动恢复配额）"
+        if retry_matches:
+            last_utc_str = retry_matches[-1]
+            try:
+                dt_utc = datetime.datetime.strptime(last_utc_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+                dt_cst = dt_utc.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
+                now_utc = datetime.datetime.now(datetime.timezone.utc)
+                rem_sec = int((dt_utc - now_utc).total_seconds())
+                if rem_sec > 0:
+                    wait_tip = f"需等待至 {C_YELLOW}北京时间 {dt_cst.strftime('%H:%M:%S')}{C_RESET}（UTC {last_utc_str}，剩余约 {rem_sec // 60} 分 {rem_sec % 60} 秒）"
+                else:
+                    wait_tip = f"原定冷却时间（北京时间 {dt_cst.strftime('%H:%M:%S')}）{C_GREEN}已过，修复根因后现在即可重新启动！{C_RESET}"
+            except Exception:
+                wait_tip = f"需等待至 UTC {last_utc_str}"
+        cause = (f"域名 {hy2_dom or ''} 在短时间内连续 5 次证书验证失败，触发了 Let's Encrypt 保护限流（HTTP 429）。\n"
+                 f"      解封时间：{wait_tip}")
+        fix = ("      1) 【重要】若服务仍在「异常循环重启中」，请立即在本菜单暂停服务（systemctl stop hysteria-server），\n"
+               "         否则配额一恢复又会被 5 秒一次的自动重启消耗掉，导致解封时间不断顺延！\n"
+               "      2) 先按上方【首次根因】彻底解决 80 端口安全组放行或 DNS 解析问题；\n"
+               "      3) 到达解封时间后再启动 hysteria-server；\n"
+               "      4) 若不想等待冷却：可在 DNS 新增另一个子域名换名部署，或在「主菜单 4 -> 1 -> 7」先切为【10 年自签证书】立即使用。")
+        findings.append(("触发 Let's Encrypt 证书申请频率限制 (HTTP 429 rateLimited)", cause, fix))
+
+    # 3. ACME Unauthorized / wrong IP / CF orange cloud / nginx 404
+    if "urn:ietf:params:acme:error:unauthorized" in analysis_text or "Invalid response from" in analysis_text:
+        v4s, v6s = resolve_domain(hy2_dom)
+        cf_on = any(is_cf_like_ip(x) for x in v4s)
+        dns_info = f"当前探测 {hy2_dom} -> IPv4: {','.join(v4s) or '无'} | IPv6: {','.join(v6s) or '无'}（本机 IPv4: {vps_v4 or '无'}）"
+        extra = ""
+        if cf_on:
+            extra = f"\n      {C_RED}★ 检测到域名解析到了 Cloudflare CDN IP！Hysteria 2 必须关闭橙色小云朵（改为灰色“仅 DNS”）！{C_RESET}"
+        elif v6s and not vps_v6:
+            extra = f"\n      {C_RED}★ 检测到本机无公网 IPv6，但域名存在 AAAA 记录 ({','.join(v6s)})，Let's Encrypt 优先走 IPv6 导致验证失败！{C_RESET}"
+        cause = f"Let's Encrypt 访问到了 80 端口，但返回内容不是本机 Hysteria 2 的验证响应。\n      {dns_info}{extra}"
+        fix = ("      1) 去 DNS 控制台确认已【关闭 Cloudflare 橙色小云朵】（设为 DNS Only / 灰云），且 A 记录精确指向本机 IP；\n"
+               "      2) 若本机无公网 IPv6，请删掉该域名多余的 AAAA 记录；\n"
+               "      3) 检查本机 80 端口是否被 Nginx / Caddy / Apache 抢占（可运行 ss -tlnp | grep :80 查看）。")
+        findings.append(("ACME 证书验证响应无效 (unauthorized / 域名指错或未关 CF 小云朵)", cause, fix))
+
+    # 4. ACME DNS error
+    if "urn:ietf:params:acme:error:dns" in analysis_text or "NXDOMAIN" in analysis_text or "no valid A records" in analysis_text:
+        findings.append((
+            "域名 DNS 尚未生效或拼写错误 (NXDOMAIN / 无有效解析记录)",
+            f"Let's Encrypt 权威 DNS 查询不到域名 {hy2_dom} 的有效 A/AAAA 解析记录。",
+            f"      1) 检查域名是否拼写有误，并在 DNS 服务商添加 A 记录指向 {vps_v4 or '本机公网IP'}（关闭小云朵）；\n"
+            f"      2) DNS 刚添加通常需等待 1~3 分钟全球生效后再重启服务。"
+        ))
+
+# Shared rules (Hysteria 2 & Xray)
+if "address already in use" in analysis_text or "failed to listen on address" in analysis_text:
+    ports_hit = sorted(set(re.findall(r':(\d+)\b.*?(?:address already in use|failed to listen)', analysis_text)))
+    occ_lines = []
+    for ln in ss_out.splitlines():
+        if any(f":{p} " in ln or ln.endswith(f":{p}") for p in (ports_hit or ["80", "443"])):
+            occ_lines.append("         " + ln.strip())
+    occ_txt = ("\n      当前占用进程检测：\n" + "\n".join(occ_lines[:5])) if occ_lines else ""
+    findings.append((
+        f"端口被其他程序占用 (address already in use: {', '.join(ports_hit) or '监听冲突'})",
+        f"服务启动时无法绑定所需端口（如主端口或 ACME 验证所需的 TCP 80 已被占用）。{occ_txt}",
+        "      1) 若被本机 Nginx / Apache / Caddy / 旧代理程序占用，可先停止冲突服务（如 systemctl stop nginx）；\n"
+        "      2) 或进入 buds「主菜单 4) 节点手动维护」将当前节点修改到其他空闲端口。"
+    ))
+
+if any(k in analysis_text for k in ("permission denied", "failed to load cert", "failed to load key", "failed to find any PEM data", "open /etc/hysteria/", "open /etc/xray/")):
+    if "no such file or directory" in analysis_text or "permission denied" in analysis_text or "PEM" in analysis_text or "failed to load" in analysis_text:
+        findings.append((
+            "证书 / 私钥 / ECH 密钥文件读取失败或权限不足",
+            "服务账户 (hysteria / xray) 无法读取证书、私钥或 ech.pem，或手动粘贴的证书内容不完整。",
+            "      1) 进入 buds「主菜单 4) 节点手动维护」重新生成自签证书 / ECH 密钥，或重新部署粘贴完整 PEM（含头尾 BEGIN/END 行）；\n"
+            "      2) 确认文件属主权限：Hysteria 目录归属 hysteria:hysteria，Xray 目录归属 xray:xray。"
+        ))
+
+if "network is unreachable" in analysis_text:
+    findings.append((
+        "出站网络连接不可达 (network is unreachable，常见于单栈机器误拨 IPv6)",
+        "本机无可用公网 IPv6 路由，但代理核心尝试向目标网站的 IPv6 地址发起连接。",
+        "      • 进入 buds「主菜单 4) 节点手动维护」任意保存/重启一次配置，脚本会自动按当前单栈锁定 IPv4 出站 (HY2 mode=4 / Xray UseIPv4)。"
+    ))
+
+if not is_hy2:
+    if "failed to load config" in analysis_text or "Failed to start: main" in analysis_text:
+        test_out = run_cmd([xray_bin, "run", "-test", "-config", xray_conf]) if os.path.exists(xray_bin) else ""
+        findings.append((
+            "Xray 配置文件校验失败 (config.json 语法或字段异常)",
+            f"Xray 核心无法加载 {xray_conf}。\n      校验输出：{test_out.strip()[:220]}",
+            "      • 可在 buds「主菜单 2) 或 3)」重新部署覆盖标准配置，或从 /etc/xray/config.json.bak.* 备份文件恢复。"
+        ))
+    if any(k in analysis_text for k in ("REALITY:", "invalid user", "rejected", "tls: bad record MAC")):
+        findings.append((
+            "Xray 客户端握手或身份校验失败 (时间不同步 / 参数不一致 / 目标站异常)",
+            "日志中出现客户端连接被拒或 TLS/Reality 握手失败记录。",
+            "      1) 【最常见】检查电脑/手机与服务器系统时间误差是否超过 90 秒（VPS 可执行 timedatectl set-ntp true 同步时间）；\n"
+            "      2) 在 buds「主菜单 5) / 6)」重新复制最新分享链接或导出 Clash 配置，确保 UUID / PublicKey / ShortId / Path 完全一致；\n"
+            "      3) 若为 Reality 节点，可在「主菜单 4 -> 2 -> 3」测速切换更稳定的伪装目标站 (SNI)。"
+        ))
+
+# Healthy service proactive checks (when service IS active, check why client might still fail to connect!)
+if active_state == "active" and not findings:
+    proactive_notes = []
+    if is_hy2 and "hy2" in nodes:
+        h = nodes["hy2"]
+        hp = str(h.get("port", ""))
+        hh = h.get("hop_range", "")
+        hdom = h.get("server", "")
+        v4s, _ = resolve_domain(hdom)
+        if v4s and any(is_cf_like_ip(x) for x in v4s):
+            proactive_notes.append(f"{C_RED}• 警告：Hysteria 2 域名 ({hdom}) 当前解析到了 Cloudflare CDN ({','.join(v4s)})！HY2 走 UDP 不支持套 CF 小云朵，请去 CF 关掉橙云改为仅 DNS！{C_RESET}")
+        elif v4s and vps_v4 and vps_v4 not in v4s:
+            proactive_notes.append(f"{C_YELLOW}• 注意：域名 {hdom} 当前解析 IP ({','.join(v4s)}) 与本机公网 IPv4 ({vps_v4}) 不一致，请核对 DNS 记录。{C_RESET}")
+        if hp and not local_fw_allows(hp, "udp"):
+            proactive_notes.append(f"{C_YELLOW}• 本机防火墙 ({fw_backend}) 尚未放行主端口 {hp}/udp，请到主菜单 8) 一键放行。{C_RESET}")
+        if hh and not local_fw_allows(hh.replace("-", ":"), "udp"):
+            proactive_notes.append(f"{C_YELLOW}• 本机防火墙 ({fw_backend}) 尚未放行端口跳跃段 {hh}/udp，请到主菜单 8) 一键放行。{C_RESET}")
+        if fw_backend == "ufw" and hp:
+            m_pkt = re.search(rf'(?m)^\s*(\d+)\s+\d+\s+ACCEPT\s+17\b.*udp dpt:{re.escape(hp)}\b', ipt_ufw)
+            if m_pkt and int(m_pkt.group(1)) == 0:
+                proactive_notes.append(
+                    f"{C_YELLOW}• 网卡入站提示：服务已正常监听 UDP {hp}，但当前入站命中包数为 0。\n"
+                    f"  若此时客户端连不上 / 测速超时，请重点检查【云厂商网页后台 -> 安全组】是否已放行入站 UDP {hp}{(' 与 UDP ' + hh) if hh else ''}！{C_RESET}"
+                )
+    elif (not is_hy2) and ("reality" in nodes or "cf_cdn" in nodes):
+        for nkey, label in (("reality", "VLESS+Reality"), ("cf_cdn", "VLESS+CF CDN")):
+            if nkey in nodes:
+                tp = str(nodes[nkey].get("port", ""))
+                if tp and not local_fw_allows(tp, "tcp"):
+                    proactive_notes.append(f"{C_YELLOW}• 本机防火墙 ({fw_backend}) 尚未放行 {label} 端口 {tp}/tcp，请到主菜单 8) 一键放行。{C_RESET}")
+                if fw_backend == "ufw" and tp:
+                    m_pkt = re.search(rf'(?m)^\s*(\d+)\s+\d+\s+ACCEPT\s+6\b.*tcp dpt:{re.escape(tp)}\b', ipt_ufw)
+                    if m_pkt and int(m_pkt.group(1)) == 0:
+                        proactive_notes.append(
+                            f"{C_YELLOW}• 网卡入站提示：{label} 已正常监听 TCP {tp}，但当前入站命中包数为 0。\n"
+                            f"  若客户端连不上（或 CF 报 521/522），请检查【云厂商后台安全组】是否已放行入站 TCP {tp}！{C_RESET}"
+                        )
+
+    print(f"\n  {C_GREEN}✓ 未在当前运行周期日志中发现致命错误（进程工作正常）。{C_RESET}")
+    if proactive_notes:
+        print(f"\n  {C_BOLD}【关联连通性主动巡检提示】{C_RESET}")
+        for pn in proactive_notes:
+            print("  " + pn)
+    else:
+        print(f"  {C_DIM}提示：若服务端正常但客户端仍无法上网，可在本菜单选 7) 查看《常见故障排查手册》（核对云后台安全组、系统时间误差、CF SSL 模式等）。{C_RESET}")
+elif findings:
+    print(f"\n  {C_YELLOW}{C_BOLD}【常见错误原因定位与解决操作引导（共命中 {len(findings)} 项）】{C_RESET}")
+    for idx, (title_txt, cause_txt, fix_txt) in enumerate(findings, 1):
+        print(f"\n  {C_RED}{C_BOLD}◆ 问题 {idx}：{title_txt}{C_RESET}")
+        print(f"    {C_BOLD}原因分析：{C_RESET}{cause_txt}")
+        print(f"    {C_GREEN}{C_BOLD}解决办法：{C_RESET}\n{fix_txt}")
+else:
+    print(f"\n  {C_YELLOW}• 服务当前未正常运行，但日志未命中预置特征库。{C_RESET}")
+    print("    建议参考上方原始报错关键词，或在本菜单选 7) 查看《遇到问题的一般解决办法与排查手册》。")
+PY
+}
+
+show_service_logs_with_diagnosis() {
+  local svc="$1" label="$2" lines="${3:-50}"
+  title "查看 ${label} 运行日志与智能错误解读"
+  if [[ ! -f "/etc/systemd/system/${svc}" ]]; then
+    warn "${label} 尚未安装部署。"
+    return 0
+  fi
+
+  printf "${C_BOLD}【1. systemd 服务状态摘要】${C_RESET}\n"
+  systemctl status "$svc" --no-pager -l -n 5 2>/dev/null || true
+
+  if [[ "$svc" == "xray.service" && -x "$XRAY_BIN" && -f "$XRAY_CONF" ]]; then
+    echo ""
+    printf "${C_BOLD}【2. Xray 配置文件语法自检】${C_RESET}\n"
+    "$XRAY_BIN" run -test -config "$XRAY_CONF" 2>&1 || true
+  fi
+
+  echo ""
+  printf "${C_BOLD}【最近 %s 条原始日志 (journalctl -u %s)】${C_RESET}\n" "$lines" "$svc"
+  hr
+  journalctl -u "$svc" -n "$lines" --no-pager 2>/dev/null || warn "读取 journalctl 日志失败。"
+  hr
+
+  # Automatically interpret errors and guide the user right below the raw logs!
+  analyze_service_errors "$svc"
+}
+
+follow_service_live_logs() {
+  local svc="$1" label="$2"
+  if [[ ! -f "/etc/systemd/system/${svc}" ]]; then
+    warn "${label} 尚未安装部署。"
+    pause
+    return 0
+  fi
+  title "实时滚动跟踪 ${label} 日志"
+  info "正在实时输出 ${svc} 最新日志（在客户端发起连接可观察握手动态；按 Ctrl+C 返回日志菜单）..."
+  hr
+  (
+    trap 'exit 0' INT
+    journalctl -u "$svc" -n 25 -f
+  ) || true
+  echo ""
+  ok "已退出实时日志跟踪。"
+}
+
+run_full_smart_diagnosis() {
+  title "一键全自动故障诊断（服务状态 + 历史日志 + DNS + 防火墙 + 云安全组探测）"
+  probe_ip_stack 0
+
+  printf "${C_BOLD}【基础环境与系统时间校准检查】${C_RESET}\n"
+  local ntp_sync utc_now
+  ntp_sync="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo unknown)"
+  utc_now="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  printf "  • 服务器当前时间 : ${C_CYAN}%s${C_RESET} | NTP 自动同步: %s\n" \
+    "$utc_now" "$( [[ "$ntp_sync" == "yes" ]] && printf "${C_GREEN}已开启 (正常)${C_RESET}" || printf "${C_YELLOW}${ntp_sync} (若与客户端相差>90秒会导致 Reality/TLS 握手失败，可执行 timedatectl set-ntp true)${C_RESET}" )"
+  printf "  • 网络栈与防火墙 : 模式=${C_CYAN}%s${C_RESET} | IPv4=${C_GREEN}%s${C_RESET} | 系统防火墙=${C_YELLOW}%s${C_RESET}\n" \
+    "$IP_STACK_MODE" "${SERVER_IPV4:-无}" "$(detect_firewall_backend)"
+
+  echo ""
+  printf "${C_BOLD}【代理入站端口实际监听检测】${C_RESET}\n"
+  local ss_proxy hy2_lp
+  hy2_lp="$(node_get hy2 port)"
+  ss_proxy="$({
+    [[ -n "$hy2_lp" ]] && ss -ulnp 2>/dev/null | grep "hysteria" | grep -E ":${hy2_lp}[[:space:]]" || ss -ulnp 2>/dev/null | grep "hysteria" | head -n 3
+    ss -tlnp 2>/dev/null | grep -E 'hysteria|xray'
+  } || true)"
+  if [[ -n "$ss_proxy" ]]; then
+    printf "%s\n" "$ss_proxy" | sed 's/^/  /'
+  else
+    warn "当前没有任何 hysteria 或 xray 进程在监听入站端口（服务未启动或启动失败）！"
+  fi
+
+  [[ -f "/etc/systemd/system/hysteria-server.service" ]] && analyze_service_errors "hysteria-server.service"
+  [[ -f "/etc/systemd/system/xray.service" ]] && analyze_service_errors "xray.service"
+
+  # Offer immediate one-click action if hysteria-server is stuck in auto-restart loop!
+  local hy2_act
+  hy2_act="$(systemctl show -p ActiveState --value hysteria-server.service 2>/dev/null || true)"
+  if [[ "$hy2_act" == "activating" ]]; then
+    echo ""
+    hr
+    warn "检测到 Hysteria 2 当前处于每 5 秒一次的【异常循环重启】状态！"
+    printf "  ${C_DIM}若正在使用 ACME 申请证书且云后台尚未放行 TCP 80，持续自动重启会不断延长 Let's Encrypt 限流封禁时间。${C_RESET}\n"
+    if [[ -t 0 ]]; then
+      printf "  ${C_CYAN}1)${C_RESET} 立即暂停 Hysteria 2 循环重启（等去云后台放行完安全组后再启动）[推荐]\n"
+      printf "  ${C_CYAN}2)${C_RESET} 我已修复安全组/DNS，立即重新启动 Hysteria 2 并验证\n"
+      printf "  ${C_CYAN}0)${C_RESET} 暂不操作\n"
+      local qa
+      read -r -p "请选择 [默认 1]: " qa
+      qa="${qa:-1}"
+      if [[ "$qa" == "1" ]]; then
+        systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+        ok "已暂停 hysteria-server，请按上方提示在云控制台放行安全组端口后，使用本菜单 6) 重新启动。"
+      elif [[ "$qa" == "2" ]]; then
+        verify_hy2_startup 22 && ok "Hysteria 2 已恢复正常运行！" || true
+      fi
+    else
+      printf "  ${C_YELLOW}建议执行：systemctl stop hysteria-server（待云后台安全组放行端口后再执行 systemctl start hysteria-server）${C_RESET}\n"
+    fi
+  fi
+}
+
+show_general_troubleshooting_guide() {
+  title "遇到问题的一般解决办法与常见故障排查手册"
+  cat <<EOF
+${C_CYAN}${C_BOLD}一、遇到“启动异常 / 连不上 / 测速 -1”的五步通用排查法（按顺序必能定位）${C_RESET}
+  ${C_BOLD}第 1 步：看服务是否真正在跑${C_RESET} -> 在日志中心选 ${C_CYAN}1) 一键智能诊断${C_RESET} 或看主面板状态：
+          • 若显示 ${C_RED}● 启动失败 / 异常重启中 / 已停止${C_RESET}：问题一定在服务端（90% 是 80 端口未通导致证书申请失败，或端口冲突）。
+          • 若显示 ${C_GREEN}● 运行中${C_RESET} 但客户端测速超时/-1：问题在外部链路（90% 是云厂商网页后台【安全组】未放行端口，或参数未同步）。
+  ${C_BOLD}第 2 步：查云厂商网页后台【安全组 / 云端防火墙】（新手头号踩坑点！）${C_RESET}
+          • RAKsmart / 阿里云 / 腾讯云 / 华为云 / AWS / Oracle / GCP 等默认开启云端白名单（往往只放行 SSH 和 3389）。
+          • 服务器内部 UFW 放行 ≠ 云后台放行！必须去云服务商网页控制台，把「${C_GREEN}进 / 入站 (Inbound)${C_RESET}」所需端口加上：
+            - Hysteria 2 (ACME 证书) ：放行 ${C_YELLOW}TCP 80${C_RESET} + ${C_YELLOW}UDP 主端口${C_RESET} + ${C_YELLOW}UDP 跳跃端口段${C_RESET}
+            - VLESS + Reality        ：放行 ${C_YELLOW}TCP 监听端口${C_RESET}（如 443）
+            - VLESS + CF CDN         ：放行 ${C_YELLOW}TCP 监听端口${C_RESET}（443 / 2053 / 2083 / 2087 / 2096 / 8443）
+  ${C_BOLD}第 3 步：查域名解析与 Cloudflare 小云朵开关（切忌开反！）${C_RESET}
+          • ${C_GREEN}Hysteria 2${C_RESET}          ：基于 UDP/QUIC，${C_RED}严禁开启 CF 橙色小云朵${C_RESET}（必须设为灰色“仅 DNS”），且单栈 IPv4 机器不要留 AAAA 记录。
+          • ${C_GREEN}VLESS + Reality${C_RESET}     ：直接填 VPS 公网 IP 连接，无需自有域名。
+          • ${C_GREEN}VLESS + CF CDN${C_RESET}      ：${C_YELLOW}必须开启 CF 橙色小云朵${C_RESET}，且 CF 的 SSL/TLS 加密模式必须设为【完全 (Full)】（不能选灵活 Flexible）。
+  ${C_BOLD}第 4 步：查系统时间误差（TLS 1.3 / Reality / HY2 对时间极其敏感）${C_RESET}
+          • 服务器与手机/电脑的 UTC 时间误差不能超过 ${C_YELLOW}90 秒${C_RESET}，否则握手会静默失败。
+          • 服务器一键校准时间命令：${C_CYAN}timedatectl set-ntp true${C_RESET}；同时开启电脑/手机“自动设置时间”。
+  ${C_BOLD}第 5 步：查本地客户端核心与代理冲突${C_RESET}
+          • 每次在服务端改完端口/密码/UUID/ECH 后，务必从菜单 ${C_CYAN}5)${C_RESET} 或 ${C_CYAN}6)${C_RESET} 重新导入最新链接或 Clash 配置。
+          • Windows 上不要同时开两个代理软件抢系统代理/TUN；v2rayN 建议将 Hysteria2 核心切为官方 ${C_GREEN}hysteria2${C_RESET} 以启用 Chrome 指纹。
+
+${C_CYAN}${C_BOLD}二、高频报错代码与症状速查表${C_RESET}
+  ${C_YELLOW}1. 日志报 Timeout during connect (likely firewall problem)${C_RESET}
+     → Let's Encrypt 连不上你服务器的 TCP 80 端口。去云厂商控制台【安全组】放行入站 TCP 80（及 HY2 的 UDP 端口），再重启服务。
+     → 若该 VPS 商家彻底封禁 80 端口（如部分 NAT 机），到「主菜单 4 -> 1 -> 7」改用【10 年自签证书】即可绕过 80 端口立即启动。
+
+  ${C_YELLOW}2. 日志报 HTTP 429 ... rateLimited (too many failed authorizations)${C_RESET}
+     → 连续 5 次申请证书失败触发了 Let's Encrypt 临时冷却（通常等 12~60 分钟自动恢复，日志诊断会显示精确北京时间）。
+     → 先在本菜单暂停 Hysteria 2 循环重启 -> 修好安全组/DNS -> 到点后再启动；或直接切【10 年自签证书】/ 换个子域名立刻用。
+
+  ${C_YELLOW}3. 日志报 address already in use（端口被占用）${C_RESET}
+     → 本机已有 Nginx / Caddy / 旧代理占用了 80 或 443。停掉冲突程序（systemctl stop nginx），或在「主菜单 4」给节点换个端口。
+
+  ${C_YELLOW}4. Hysteria 2 能连上，但用几分钟就断流 / 晚高峰被限速到几 Mbps${C_RESET}
+     → 典型本地运营商针对单端口大流量 UDP 的 QoS 阻断。解决办法：
+       ① 在「主菜单 4 -> 1 -> 2」开启 ${C_GREEN}UDP 端口跳跃${C_RESET}（如 24300-24400，记得云后台安全组同步放行该 UDP 段）；
+       ② 在「主菜单 4 -> 1 -> 5」开启 ${C_GREEN}服务端温和模式 (ignoreClientBandwidth=true + BBR)${C_RESET}，防止客户端 Brutal 发包过猛触发反 PCDN；
+       ③ 在主菜单选 ${C_GREEN}2) 叠加部署 VLESS + Reality (TCP 443)${C_RESET} + 选项 ${C_GREEN}9) TCP Brutal v2${C_RESET}，UDP 受限时秒切 TCP 节点稳如泰山。
+
+  ${C_YELLOW}5. Cloudflare CDN 节点连不上 / 浏览器访问域名报错码对照${C_RESET}
+     • ${C_RED}521 / 522${C_RESET} ：CF 回源连不上你的 VPS -> 检查云后台安全组与本机防火墙是否放行了该 TCP 端口（如 8443/2096/443），以及 Xray 是否运行。
+     • ${C_RED}525 / 526${C_RESET} ：CF SSL 模式不匹配 -> 用脚本默认自签证书时，CF 后台 SSL/TLS 必须选【完全 (Full)】，不能选“完全严格”或“灵活”。
+     • ${C_RED}403 (1034)${C_RESET}：优选 IP 踩到了 CF 企业专用段（如 104.16.x.x）-> 按「主菜单 7」使用免费版可用网段重新测速优选 IP。
+EOF
+}
+
+service_quick_control_menu() {
+  title "代理服务快捷启停与状态控制"
+  printf "  当前状态 : Hysteria 2 %b  |  Xray-core %b\n" \
+    "$(status_badge hysteria-server.service)" "$(status_badge xray.service)"
+  hr
+  printf "  ${C_CYAN}1)${C_RESET} 启动 / 重启 Hysteria 2（带实时证书就绪与启动校验）\n"
+  printf "  ${C_CYAN}2)${C_RESET} 停止 Hysteria 2（在修复安全组/等待 ACME 限流冷却期间暂停循环重试）\n"
+  printf "  ${C_CYAN}3)${C_RESET} 启动 / 重启 Xray-core（带 config.json 语法预检）\n"
+  printf "  ${C_CYAN}4)${C_RESET} 停止 Xray-core\n"
+  printf "  ${C_CYAN}5)${C_RESET} 一键校准服务器 NTP 系统时间（timedatectl set-ntp true）\n"
+  printf "  ${C_CYAN}0)${C_RESET} 返回日志与排障中心\n"
+  hr
+  local sc
+  read -r -p "请选择 [0-5]: " sc
+  case "$sc" in
+    1)
+      if [[ ! -f "/etc/systemd/system/hysteria-server.service" ]]; then
+        warn "Hysteria 2 尚未安装。"
+      elif verify_hy2_startup 22; then
+        ok "Hysteria 2 已正常运行！"
+      else
+        analyze_service_errors "hysteria-server.service"
+      fi
+      pause
+      ;;
+    2)
+      systemctl stop hysteria-server.service >/dev/null 2>&1 || true
+      ok "已停止 Hysteria 2 服务（不会再后台自动重试）。"
+      pause
+      ;;
+    3)
+      if [[ ! -f "/etc/systemd/system/xray.service" ]]; then
+        warn "Xray-core 尚未安装。"
+      else
+        if [[ -x "$XRAY_BIN" && -f "$XRAY_CONF" ]] && ! "$XRAY_BIN" run -test -config "$XRAY_CONF"; then
+          err "Xray 配置文件语法校验未通过，请根据上方报错检查。"
+        else
+          systemctl restart xray.service
+          sleep 1
+          if systemctl is-active --quiet xray.service; then
+            ok "Xray-core 已成功启动运行！"
+          else
+            err "Xray-core 启动失败："
+            analyze_service_errors "xray.service"
+          fi
+        fi
+      fi
+      pause
+      ;;
+    4)
+      systemctl stop xray.service >/dev/null 2>&1 || true
+      ok "已停止 Xray-core 服务。"
+      pause
+      ;;
+    5)
+      timedatectl set-ntp true >/dev/null 2>&1 || true
+      ok "已开启系统 NTP 时间同步，当前 UTC 时间: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+      pause
+      ;;
     *) return 0 ;;
   esac
+}
+
+view_logs_menu() {
+  ensure_dependencies
+  while true; do
+    clear 2>/dev/null || true
+    title "服务日志查看、智能错误诊断与常见故障排障中心"
+    printf "  当前状态 : Hysteria 2 %b  |  Xray-core %b  |  系统防火墙: ${C_YELLOW}%s${C_RESET}\n" \
+      "$(status_badge hysteria-server.service)" "$(status_badge xray.service)" "$(detect_firewall_backend)"
+    printf "  ${C_DIM}说明：查看日志时会自动扫描历史关键报错（穿透循环重启刷屏），并用中文给出具体原因与解决步骤。${C_RESET}\n"
+    hr
+    printf "  ${C_CYAN}${C_BOLD}1)${C_RESET} ${C_GREEN}一键全自动智能故障诊断（服务状态 + 历史报错 + DNS + 防火墙 + 云安全组检测）[推荐]${C_RESET}\n"
+    printf "  ${C_CYAN}2)${C_RESET} 查看 Hysteria 2 运行日志（最近 50 条 + 常见错误中文解读与解决引导）\n"
+    printf "  ${C_CYAN}3)${C_RESET} 查看 Xray-core 运行日志（最近 50 条 + 配置自检 + 常见错误中文解读）\n"
+    printf "  ${C_CYAN}4)${C_RESET} 实时滚动跟踪 Hysteria 2 日志（journalctl -f，按 Ctrl+C 安全返回本菜单）\n"
+    printf "  ${C_CYAN}5)${C_RESET} 实时滚动跟踪 Xray-core 日志（journalctl -f，按 Ctrl+C 安全返回本菜单）\n"
+    printf "  ${C_CYAN}6)${C_RESET} 服务快捷控制（启动 / 停止防 ACME 限流 / 重启服务 / 校准服务器时间）\n"
+    printf "  ${C_CYAN}7)${C_RESET} ${C_YELLOW}查看《遇到问题的一般解决办法与常见故障排查手册》（全场景速查）${C_RESET}\n"
+    printf "  ${C_CYAN}0)${C_RESET} 返回上一级菜单\n"
+    hr
+    local lc
+    read -r -p "请选择 [0-7]: " lc
+    case "$lc" in
+      1) run_full_smart_diagnosis; pause ;;
+      2) show_service_logs_with_diagnosis "hysteria-server.service" "Hysteria 2" 50; pause ;;
+      3) show_service_logs_with_diagnosis "xray.service" "Xray-core" 50; pause ;;
+      4) follow_service_live_logs "hysteria-server.service" "Hysteria 2" ;;
+      5) follow_service_live_logs "xray.service" "Xray-core" ;;
+      6) service_quick_control_menu ;;
+      7) show_general_troubleshooting_guide; pause ;;
+      0) return 0 ;;
+      *) warn "无效选项，请输入 0–7。"; sleep 1 ;;
+    esac
+  done
 }
 
 # ------------------------------ Self Update Checker ---------------------------
@@ -3654,30 +4476,62 @@ sys.exit(0 if parse(sys.argv[1]) > parse(sys.argv[2]) else 1)
 PY
 }
 
+get_remote_main_sha() {
+  local max_t="${1:-4}" sha=""
+  # Primary: Git Smart HTTP ref discovery (0ms CDN cache delay, no 60/hr REST API limit)
+  sha="$(curl -fsSL --connect-timeout 2 --max-time "$max_t" \
+    "https://github.com/${BUDS_REPO}/info/refs?service=git-upload-pack" 2>/dev/null \
+    | python3 -c 'import re,sys; d=sys.stdin.buffer.read(); m=re.search(rb"([0-9a-f]{40})\s+refs/heads/main\b", d); print(m.group(1).decode() if m else "")' 2>/dev/null || true)"
+  if [[ -z "$sha" ]]; then
+    sha="$(curl -fsSL --connect-timeout 2 --max-time "$max_t" \
+      "https://api.github.com/repos/${BUDS_REPO}/commits/main" 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha",""))' 2>/dev/null || true)"
+  fi
+  printf '%s' "$sha" | tr -d '[:space:]'
+}
+
 fetch_remote_buds_to() {
-  local out_file="$1" max_t="${2:-15}"
-  # Prefer GitHub Contents API raw (zero CDN cache delay), fallback to raw.githubusercontent.com
-  curl -fsSL --connect-timeout 3 --max-time "$max_t" \
+  local out_file="$1" max_t="${2:-15}" sha=""
+  sha="$(get_remote_main_sha 4)"
+  if [[ -n "$sha" ]]; then
+    BUDS_REMOTE_SHA="$sha"
+    # Immutable commit-pinned URL bypasses Fastly 5-minute branch cache 100% of the time
+    if curl -fsSL --connect-timeout 3 --max-time "$max_t" \
+      "https://raw.githubusercontent.com/${BUDS_REPO}/${sha}/buds.sh" -o "$out_file" 2>/dev/null \
+      && grep -q '^BUDS_VERSION=' "$out_file" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if curl -fsSL --connect-timeout 3 --max-time "$max_t" \
     -H "Accept: application/vnd.github.raw+json" \
-    "$BUDS_API_RAW_URL" -o "$out_file" 2>/dev/null && return 0
-  curl -fsSL --connect-timeout 3 --max-time "$max_t" \
-    "$BUDS_RAW_URL" -o "$out_file" 2>/dev/null && return 0
+    "$BUDS_API_RAW_URL" -o "$out_file" 2>/dev/null \
+    && grep -q '^BUDS_VERSION=' "$out_file" 2>/dev/null; then
+    return 0
+  fi
+  if curl -fsSL --connect-timeout 3 --max-time "$max_t" \
+    -H "Cache-Control: no-cache" \
+    "${BUDS_RAW_URL}?t=$(date +%s)" -o "$out_file" 2>/dev/null \
+    && grep -q '^BUDS_VERSION=' "$out_file" 2>/dev/null; then
+    return 0
+  fi
   return 1
 }
 
 check_buds_update() {
-  # Fast non-blocking check (<=3s timeout) with zero-delay API primary + raw fallback
-  local tmp line ver
+  # Fast non-blocking check: detects both version bump AND same-version SHA-256 code hotfixes
+  local tmp line ver remote_hash local_hash=""
   tmp="$(mktemp)"
-  if ! fetch_remote_buds_to "$tmp" 3; then
+  if ! fetch_remote_buds_to "$tmp" 4; then
     rm -f "$tmp"
     BUDS_REMOTE_VER=""
     BUDS_UPDATE_STATUS="offline"
     return 1
   fi
   line="$(grep -m1 '^BUDS_VERSION=' "$tmp" || true)"
-  rm -f "$tmp"
   ver="$(printf '%s' "$line" | sed -E 's/^BUDS_VERSION="?([^"]+)"?/\1/' | tr -d '[:space:]')"
+  remote_hash="$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')"
+  [[ -f "$BUDS_BIN" ]] && local_hash="$(sha256sum "$BUDS_BIN" 2>/dev/null | awk '{print $1}')"
+  rm -f "$tmp"
   if [[ -z "$ver" ]]; then
     BUDS_REMOTE_VER=""
     BUDS_UPDATE_STATUS="offline"
@@ -3685,6 +4539,8 @@ check_buds_update() {
   fi
   BUDS_REMOTE_VER="$ver"
   if semver_gt "$ver" "$BUDS_VERSION"; then
+    BUDS_UPDATE_STATUS="available"
+  elif [[ -n "$remote_hash" && -n "$local_hash" && "$remote_hash" != "$local_hash" ]] && ! semver_gt "$BUDS_VERSION" "$ver"; then
     BUDS_UPDATE_STATUS="available"
   else
     BUDS_UPDATE_STATUS="latest"
@@ -3695,51 +4551,64 @@ check_buds_update() {
 update_buds_self() {
   local interactive="${1:-1}"
   if [[ "$interactive" == "1" ]]; then
-    title "检测并更新 buds 脚本（GitHub: ${BUDS_REPO}）"
-    info "正在向 GitHub 检测最新版本..."
+    title "自动从 GitHub 抓取更新 buds 脚本（${BUDS_REPO}）"
+    info "正在直连 GitHub 获取最新 main 分支提交（绕过 CDN 缓存）..."
   fi
-  check_buds_update || true
 
-  if [[ "$BUDS_UPDATE_STATUS" == "offline" ]]; then
-    err "连接 GitHub 失败，请检查 VPS 网络后重试。"
+  local tmp_file="${BUDS_BIN}.tmp.$$"
+  if ! fetch_remote_buds_to "$tmp_file" 20; then
+    rm -f "$tmp_file"
+    BUDS_UPDATE_STATUS="offline"
+    err "连接 GitHub 拉取最新脚本失败，请检查 VPS 网络后重试。"
     [[ "$interactive" == "1" ]] && pause
     return 1
   fi
 
-  local commit_msg=""
-  commit_msg="$(curl -fsSL --connect-timeout 2 --max-time 3 "https://api.github.com/repos/${BUDS_REPO}/commits/main" 2>/dev/null \
-    | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("sha","")[:7] + " - " + d.get("commit",{}).get("message","").splitlines()[0])' 2>/dev/null || true)"
-
-  printf "  当前版本 : ${C_CYAN}v%s${C_RESET}\n" "$BUDS_VERSION"
-  printf "  远端版本 : ${C_GREEN}v%s${C_RESET}%s\n" "$BUDS_REMOTE_VER" "${commit_msg:+ (${commit_msg})}"
-
-  if [[ "$BUDS_UPDATE_STATUS" == "latest" && "$interactive" == "1" ]]; then
-    ok "当前已是最新版本！"
-    read -r -p "是否仍要强制从 GitHub 重新拉取覆盖最新 main？[y/N]: " f_ans
-    [[ "${f_ans,,}" != "y" ]] && { pause; return 0; }
-  elif [[ "$interactive" == "1" ]]; then
-    printf "  ${C_YELLOW}发现新版本 v%s！${C_RESET}\n" "$BUDS_REMOTE_VER"
-    read -r -p "立即下载更新并热重启 buds？[Y/n]: " u_ans
-    [[ "${u_ans,,}" == "n" ]] && return 0
+  if ! bash -n "$tmp_file" 2>/dev/null; then
+    rm -f "$tmp_file"
+    err "远端脚本语法校验未通过，已自动中止覆盖并保留当前版本。"
+    [[ "$interactive" == "1" ]] && pause
+    return 1
   fi
 
-  info "正在从 GitHub 下载 buds.sh 并进行 bash -n 语法校验..."
-  if fetch_remote_buds_to "${BUDS_BIN}.tmp" 20 && bash -n "${BUDS_BIN}.tmp"; then
-    mv -f "${BUDS_BIN}.tmp" "$BUDS_BIN"
-    chmod 755 "$BUDS_BIN"
-    ok "buds 已更新至 v${BUDS_REMOTE_VER}！"
-    if [[ "$interactive" == "1" ]]; then
-      info "正在自动热重启进入新版 buds 面板..."
-      sleep 1
-      exec "$BUDS_BIN"
-    fi
+  local new_ver new_hash local_hash="" short_sha=""
+  new_ver="$(grep -m1 '^BUDS_VERSION=' "$tmp_file" | sed -E 's/^BUDS_VERSION="?([^"]+)"?/\1/' | tr -d '[:space:]')"
+  new_hash="$(sha256sum "$tmp_file" 2>/dev/null | awk '{print $1}')"
+  [[ -f "$BUDS_BIN" ]] && local_hash="$(sha256sum "$BUDS_BIN" 2>/dev/null | awk '{print $1}')"
+  [[ -n "$BUDS_REMOTE_SHA" ]] && short_sha="${BUDS_REMOTE_SHA:0:7}"
+
+  if [[ "$interactive" == "1" ]]; then
+    printf "  本地版本 : ${C_CYAN}v%s${C_RESET} ${C_DIM}(sha256: %s)${C_RESET}\n" "$BUDS_VERSION" "${local_hash:0:12}"
+    printf "  远端版本 : ${C_GREEN}v%s${C_RESET}%s ${C_DIM}(sha256: %s)${C_RESET}\n" \
+      "${new_ver:-未知}" "${short_sha:+ (commit: ${short_sha})}" "${new_hash:0:12}"
+  fi
+
+  if [[ -n "$new_hash" && "$new_hash" == "$local_hash" ]]; then
+    rm -f "$tmp_file"
+    BUDS_REMOTE_VER="${new_ver:-$BUDS_VERSION}"
+    BUDS_UPDATE_STATUS="latest"
+    ok "当前脚本已与 GitHub 最新提交完全一致 (v${BUDS_VERSION})，无需重复替换。"
+    [[ "$interactive" == "1" ]] && sleep 1.5
     return 0
-  else
-    rm -f "${BUDS_BIN}.tmp"
-    err "下载或语法校验失败，已保留原脚本未改动。"
-    [[ "$interactive" == "1" ]] && pause
-    return 1
   fi
+
+  local cur_src
+  cur_src="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+  mv -f "$tmp_file" "$BUDS_BIN"
+  chmod 755 "$BUDS_BIN"
+  if [[ -f "$cur_src" && "$cur_src" != "$BUDS_BIN" ]]; then
+    cp -f "$BUDS_BIN" "$cur_src" 2>/dev/null && chmod 755 "$cur_src" 2>/dev/null || true
+  fi
+  BUDS_REMOTE_VER="${new_ver:-$BUDS_VERSION}"
+  BUDS_UPDATE_STATUS="latest"
+  ok "已自动从 GitHub 抓取并更新脚本: v${BUDS_VERSION} -> v${BUDS_REMOTE_VER}${short_sha:+ (${short_sha})}！"
+
+  if [[ "$interactive" == "1" ]]; then
+    info "正在自动热重启进入最新 buds 面板..."
+    sleep 1
+    exec "$BUDS_BIN"
+  fi
+  return 0
 }
 
 upgrade_official_cores() {
@@ -3847,13 +4716,21 @@ uninstall_menu() {
 
 # ------------------------------ Dashboard & Menu ------------------------------
 status_badge() {
-  local svc="$1"
-  if systemctl is-active --quiet "$svc" 2>/dev/null; then
-    printf "${C_GREEN}● 运行中${C_RESET}"
-  elif [[ -f "/etc/systemd/system/${svc}" ]]; then
-    printf "${C_RED}● 已停止${C_RESET}"
-  else
+  local svc="$1" state="" sub=""
+  if [[ ! -f "/etc/systemd/system/${svc}" ]]; then
     printf "${C_DIM}○ 未安装${C_RESET}"
+    return 0
+  fi
+  state="$(systemctl show -p ActiveState --value "$svc" 2>/dev/null || true)"
+  sub="$(systemctl show -p SubState --value "$svc" 2>/dev/null || true)"
+  if [[ "$state" == "active" ]]; then
+    printf "${C_GREEN}● 运行中${C_RESET}"
+  elif [[ "$state" == "activating" && "$sub" == "auto-restart" ]]; then
+    printf "${C_RED}● 异常重启中${C_RESET}"
+  elif [[ "$state" == "failed" ]]; then
+    printf "${C_RED}● 启动失败${C_RESET}"
+  else
+    printf "${C_RED}● 已停止${C_RESET}"
   fi
 }
 
@@ -3904,12 +4781,24 @@ BANNER
     "${hy2_p:+[UDP:${hy2_p}${hy2_h:+ Hop:${hy2_h}}]}" \
     "$(status_badge xray.service)" \
     "${r_p:+[Reality:${r_p}]}${cf_p:+[CF:${cf_p}]}"
+
+  local abnormal_svcs=()
+  if [[ -f "/etc/systemd/system/hysteria-server.service" ]] && ! systemctl is-active --quiet hysteria-server.service 2>/dev/null; then
+    abnormal_svcs+=("Hysteria2")
+  fi
+  if [[ -f "/etc/systemd/system/xray.service" ]] && ! systemctl is-active --quiet xray.service 2>/dev/null; then
+    abnormal_svcs+=("Xray-core")
+  fi
+  if [[ "${#abnormal_svcs[@]}" -gt 0 ]]; then
+    printf "  ${C_RED}${C_BOLD}⚠ 故障提醒${C_RESET} : ${C_YELLOW}检测到 %s 未正常运行！请输入 ${C_BOLD}11${C_RESET}${C_YELLOW} (或 ${C_BOLD}l${C_RESET}${C_YELLOW}) 查看日志诊断与修复引导${C_RESET}\n" \
+      "$(IFS='、'; echo "${abnormal_svcs[*]}")"
+  fi
   if [[ "$BUDS_UPDATE_STATUS" == "available" ]]; then
-    printf "  ${C_YELLOW}${C_BOLD}★ 更新提醒 : 发现 GitHub 新版本 v%s（当前 v%s），输入 u 立即一键更新！${C_RESET}\n" "$BUDS_REMOTE_VER" "$BUDS_VERSION"
+    printf "  ${C_YELLOW}${C_BOLD}★ 更新提醒 : 发现 GitHub 最新提交 v%s（当前 v%s），按 U 立即自动抓取更新！${C_RESET}\n" "$BUDS_REMOTE_VER" "$BUDS_VERSION"
   elif [[ "$BUDS_UPDATE_STATUS" == "latest" ]]; then
-    printf "  ${C_BOLD}脚本更新${C_RESET} : ${C_GREEN}v%s（已是 GitHub 最新版）${C_RESET} ${C_DIM}| 输入 u 可随时检测/强制拉取更新${C_RESET}\n" "$BUDS_VERSION"
+    printf "  ${C_BOLD}脚本更新${C_RESET} : ${C_GREEN}v%s（已与 GitHub 最新提交同步）${C_RESET} ${C_DIM}| 按 U 可随时自动抓取更新${C_RESET}\n" "$BUDS_VERSION"
   else
-    printf "  ${C_BOLD}脚本更新${C_RESET} : v%s ${C_DIM}（暂未连上 GitHub 检测，输入 u 可手动检测更新）${C_RESET}\n" "$BUDS_VERSION"
+    printf "  ${C_BOLD}脚本更新${C_RESET} : v%s ${C_DIM}（暂未连上 GitHub 检测，按 U 可手动抓取更新）${C_RESET}\n" "$BUDS_VERSION"
   fi
   hr
 
@@ -3926,10 +4815,10 @@ BANNER
   printf "    ${C_CYAN}8)${C_RESET} 端口放行检测与防火墙管理\n"
   printf "    ${C_CYAN}9)${C_RESET} ${C_YELLOW}官方 TCP Brutal v2 加速管理（加速 TCP 节点 / 一键退回原版 BBR）${C_RESET}\n"
   printf "   ${C_CYAN}10)${C_RESET} 一键开启 BBR + fq + 16MB TCP/UDP 缓冲区优化\n"
-  printf "   ${C_CYAN}11)${C_RESET} 查看服务实时日志\n"
+  printf "   ${C_CYAN}${C_BOLD}11)${C_RESET} ${C_GREEN}服务日志查看、智能错误诊断与常见故障排障指南${C_RESET} ${C_DIM}(快捷键: l)${C_RESET}\n"
   printf "   ${C_CYAN}12)${C_RESET} 升级官方内核与 buds 脚本\n"
   printf "   ${C_CYAN}13)${C_RESET} 卸载清理\n"
-  printf "    ${C_YELLOW}u)${C_RESET} ${C_YELLOW}检测并一键更新 buds 脚本（从 GitHub 自动热重启）${C_RESET}\n"
+  printf "    ${C_YELLOW}${C_BOLD}U)${C_RESET} ${C_YELLOW}自动从 GitHub 抓取最新 buds 脚本并热重启（输入 U 或 u 即刻自动更新）${C_RESET}\n"
   printf "    ${C_CYAN}0)${C_RESET} 退出\n"
   hr
 }
@@ -3938,13 +4827,19 @@ main() {
   require_root
   detect_system
 
-  # Non-interactive boot/stop hooks for buds-tcp-brutal.service
+  # Non-interactive boot/stop/diagnostic/update hooks
   if [[ "${1:-}" == "--apply-brutal-rules" ]]; then
     apply_saved_brutal_rules
     exit 0
   elif [[ "${1:-}" == "--flush-brutal-rules" ]]; then
     brutal_flush_all_runtime
     exit 0
+  elif [[ "${1:-}" == "--diagnose" ]]; then
+    run_full_smart_diagnosis
+    exit 0
+  elif [[ "${1:-}" == "-u" || "${1:-}" == "-U" || "${1:-}" == "--update" ]]; then
+    update_buds_self 0
+    exit $?
   fi
 
   self_install
@@ -3953,7 +4848,7 @@ main() {
 
   while true; do
     render_dashboard
-    read -r -p "请输入选项 [0-13 / u]: " choice
+    read -r -p "请输入选项 [0-13 / l / U]: " choice
     case "${choice,,}" in
       1)  deploy_hysteria2 ;;
       2)  deploy_vless_reality ;;
@@ -3965,12 +4860,12 @@ main() {
       8)  check_firewall_and_ports_menu ;;
       9)  ensure_dependencies; manage_tcp_brutal_menu ;;
       10) ensure_dependencies; setup_bbr_and_buffers; pause ;;
-      11) view_logs_menu ;;
+      11|l) view_logs_menu ;;
       12) ensure_dependencies; upgrade_official_cores ;;
       13) uninstall_menu ;;
       u)  update_buds_self 1 ;;
       0)  printf "${C_GREEN}再见！随时输入 buds 即可再次打开管理界面。${C_RESET}\n"; exit 0 ;;
-      *)  warn "无效选项，请输入 0–13 或 u。"; sleep 1 ;;
+      *)  warn "无效选项，请输入 0–13、l 或 u。"; sleep 1 ;;
     esac
   done
 }

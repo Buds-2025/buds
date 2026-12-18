@@ -1,0 +1,8 @@
+# 默认忽略所有本地私人文件（如 Clash 节点配置、密钥、教程笔记、本地辅助脚本），防止误传公开仓库
+*
+
+# 仅跟踪需要同步至 GitHub 的公开仓库文件
+!.gitignore
+!.gitattributes
+!README.md
+!buds.sh
